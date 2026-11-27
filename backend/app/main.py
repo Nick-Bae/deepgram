@@ -81,6 +81,7 @@ from app.sermon_review.room_state import (
     ProgressiveMatcherRoomState,
     build_room_state as pmm_build_room_state,
 )
+from app.gemini_pmm import GeminiPMMPipeline, _diag as _pmm_diag
 from dataclasses import replace as _dc_replace
 from app.auth.firebase_auth import verify_id_token_value
 from app.chunker.ko_chunker import KoChunker
@@ -91,14 +92,18 @@ from app.utils.korean_segments import (
     join_korean_stt_segments,
 )
 from app.gemini_live import (
+    english_ends_on_sentence_boundary as _english_ends_on_sentence_boundary,
     GEMINI_INPUT_SAMPLE_RATE,
     GEMINI_LIVE_TRANSLATE_MODEL,
     GEMINI_OUTPUT_SAMPLE_RATE,
+    GeminiLiveSession,
+    HandlerBuffers as GeminiHandlerBuffers,
     Pcm16Downsampler48To16,
     PcmChunkBuffer,
     api_key as gemini_api_key,
     audio_message as gemini_audio_message,
-    merge_transcript as merge_gemini_transcript,
+    build_handler_callbacks as build_gemini_handler_callbacks,
+    run_recovery_dispatch as run_gemini_recovery_dispatch,
     parse_server_content as parse_gemini_server_content,
     setup_message as gemini_setup_message,
     target_language_code as gemini_target_language_code,
@@ -165,6 +170,32 @@ STT_NO_SPEECH_TIMEOUT_SEC = _env_int("STT_NO_SPEECH_TIMEOUT_SEC", 120, min_value
 # broadcast path synthesizes translated audio and broadcasts it as `translated_audio`
 # so listeners hear a high-quality Neural2 voice instead of browser SpeechSynthesis.
 LISTENER_SERVER_TTS_ENABLED = _env_bool("LISTENER_TTS_ENABLED", True)
+GEMINI_VIEWER_LATENCY_TRACE = _env_bool("GEMINI_VIEWER_LATENCY_TRACE", False)
+GEMINI_LIVE_IDLE_FLUSH_MS = _env_int(
+    "GEMINI_LIVE_IDLE_FLUSH_MS",
+    1000,
+    min_value=200,
+    max_value=5000,
+)
+# Bounded grace for mid-sentence idle commits. When the base idle
+# window elapses and the English output buffer does not end on a
+# sentence boundary, wait this much longer for Gemini's output to
+# continue. Hard cap on the total wait = IDLE + GRACE; after that
+# we commit whatever is in the buffer (no text is ever held
+# indefinitely). Confirmed necessary by the 2026-11-26 replay:
+# every mid-sentence final seq 2-16 carried `reason: idle` on the
+# backend's `finalization_reason` field.
+GEMINI_LIVE_MID_SENTENCE_GRACE_MS = _env_int(
+    "GEMINI_LIVE_MID_SENTENCE_GRACE_MS",
+    1500,
+    min_value=0,
+    max_value=5000,
+)
+
+
+# _english_ends_on_sentence_boundary lives in app.gemini_live so
+# tests can import it without pulling main.py (which transitively
+# imports routes/sermon_review and the xlsx stack).
 LISTENER_SERVER_TTS_ENGINES = {
     e.strip().lower()
     for e in (os.getenv("LISTENER_TTS_ENGINES") or "deepgram").split(",")
@@ -4789,35 +4820,30 @@ async def ws_stt_gemini_live_translate(websocket: WebSocket):
             pass
         return
 
-    gemini = None
-    try:
-        gemini = await websockets.connect(
+    # GeminiLiveSession coordinates connect + setup + GoAway-triggered
+    # bounded replacement. The handler keeps a reference to `session` and
+    # uses session.send/session.recv so both audio sending and receiving
+    # transparently follow the swap on resumable rotation.
+    async def _gemini_connect():
+        return await websockets.connect(
             gemini_websocket_url(api_key),
             ping_interval=20,
             ping_timeout=20,
             close_timeout=5,
             max_size=16 * 1024 * 1024,
         )
-        await gemini.send(gemini_setup_message(target_language))
 
-        setup_complete = False
-        while not setup_complete:
-            raw_setup = await asyncio.wait_for(gemini.recv(), timeout=20)
-            try:
-                setup_event = json.loads(raw_setup)
-            except Exception:
-                continue
-            if setup_event.get("setupComplete") is not None:
-                setup_complete = True
-                break
-            if setup_event.get("error"):
-                raise RuntimeError(str(setup_event.get("error")))
+    session = GeminiLiveSession(
+        target_language=target_language,
+        connect_cb=_gemini_connect,
+    )
+    try:
+        await session.open()
     except Exception as exc:
-        if gemini is not None:
-            try:
-                await asyncio.wait_for(gemini.close(), timeout=3.0)
-            except Exception:
-                pass
+        try:
+            await session.close()
+        except Exception:
+            pass
         await websocket.send_json(
             {
                 "type": "error",
@@ -4834,11 +4860,10 @@ async def ws_stt_gemini_live_translate(websocket: WebSocket):
     except (Exception, asyncio.CancelledError) as exc:
         print(f"[GEMINI-LIVE][register_host_failed] org={org_id} room={room_id} err={exc}")
         manager.unregister_host_shutdown_callback(websocket)
-        if gemini is not None:
-            try:
-                await asyncio.wait_for(gemini.close(), timeout=3.0)
-            except Exception:
-                pass
+        try:
+            await session.close()
+        except Exception:
+            pass
         try:
             await websocket.close(code=1011)
         except Exception:
@@ -4853,11 +4878,10 @@ async def ws_stt_gemini_live_translate(websocket: WebSocket):
         _room_live_post = True
     if not _room_live_post:
         manager.note_host_disconnected(websocket)
-        if gemini is not None:
-            try:
-                await asyncio.wait_for(gemini.close(), timeout=3.0)
-            except Exception:
-                pass
+        try:
+            await session.close()
+        except Exception:
+            pass
         try:
             await websocket.close(code=1000, reason="room_ended")
         except Exception:
@@ -4865,8 +4889,8 @@ async def ws_stt_gemini_live_translate(websocket: WebSocket):
         return
 
     seq = 0
-    output_buffer = ""
-    source_buffer = ""
+    preview_epoch = 0
+    _buffers = GeminiHandlerBuffers()
     flush_task: asyncio.Task | None = None
     last_audio_touch_ts = 0.0
     total_audio_bytes = 0
@@ -4874,6 +4898,30 @@ async def ws_stt_gemini_live_translate(websocket: WebSocket):
     chunk_buffer = PcmChunkBuffer()
     probe = LatencyProbe("gemini-live-translate", org_id, room_id)
 
+    # Progressive Manuscript Matcher (PMM): wires the linked reviewed
+    # sermon into Gemini's Korean input-transcript partials so reviewed
+    # English appears during speech (not only at final). When PMM has
+    # no confident match, Gemini's own live English continues to flow.
+    # Audio stream (translated_audio) is NOT affected by PMM — caption
+    # path only. Deepgram+ChatGPT handler is unchanged.
+    pmm_room_state = pmm_build_room_state(
+        store=multichurch_store,
+        org_id=org_id,
+        room_id=room_id,
+        service_key=service_key,
+    )
+    if pmm_room_state.enabled:
+        print(
+            f"[PMM][gemini] enabled org={org_id} room={room_id} "
+            f"service={service_key} sermon={pmm_room_state.sermon_id} "
+            f"segments={len(pmm_room_state.segments)}"
+        )
+    # PMM pipeline (caption-only): wires Gemini's Korean partials into
+    # the sermon-review matcher. Logic lives in app.gemini_pmm so it
+    # can be exercised directly by tests with mocked senders. Reuses
+    # the Deepgram-style suppression semantics (explicit segment
+    # identity, completion-ratio for split-turn vs repetition, backup
+    # time-window on recent confirmed Korean for Gemini's own finals).
     async def _send_to_producer(message: dict[str, Any]) -> None:
         if closed.is_set():
             return
@@ -4884,7 +4932,55 @@ async def ws_stt_gemini_live_translate(websocket: WebSocket):
         except Exception:
             pass
 
-    async def _broadcast_translation(text: str, *, partial: bool, src_text: str = "") -> None:
+    # PMM pipeline instance — owns suppression state and preview/final
+    # dispatch. Logic lives in app.gemini_pmm so tests can exercise
+    # the exact production wiring with mocked senders.
+    def _pmm_next_seq() -> int:
+        nonlocal seq
+        seq += 1
+        return seq
+
+    async def _pmm_broadcast_to_room(message: dict[str, Any]) -> None:
+        try:
+            await manager.broadcast_room(org_id, room_id, message)
+        except Exception as exc:
+            print("[PMM][gemini][broadcast-room-error]", exc)
+
+    pmm_pipeline = GeminiPMMPipeline(
+        pmm_room_state=pmm_room_state,
+        src_lang_full=src_lang_full,
+        tgt_lang_full=tgt_lang_full,
+        org_id=org_id,
+        room_id=room_id,
+        service_key=service_key,
+        church_slug=church_slug,
+        engine_name=GEMINI_LIVE_TRANSLATE_MODEL,
+        provider="google",
+        send_to_producer=_send_to_producer,
+        broadcast_to_room=_pmm_broadcast_to_room,
+        next_seq=_pmm_next_seq,
+    )
+
+    async def _broadcast_translation(
+        text: str,
+        *,
+        partial: bool,
+        src_text: str = "",
+        finalization_reason: Optional[str] = None,
+    ) -> None:
+        """Broadcast Gemini translation text.
+
+        `src_text` is the pairing — the Korean we associate with
+        this English. For partials it comes from
+        `buffers.source_at_first_output` directly; for finals the
+        caller (`_commit_output`) also passes the snapshot. Pipeline
+        gates, reviewed-text lookup, same-Korean dedup, AND the
+        viewer's src label all use this one value. May be empty
+        when the English began before any Korean transcription
+        arrived — in which case reviewed lookup is skipped and the
+        broadcast's src is empty (honest unknown), never silently
+        filled from the current buffer.
+        """
         nonlocal seq
         if partial:
             probe.mark_t1()
@@ -4892,6 +4988,60 @@ async def ws_stt_gemini_live_translate(websocket: WebSocket):
             probe.mark_t2()
         clean = " ".join((text or "").split())
         clean_src = " ".join((src_text or "").split())
+        # PMM gate (caption-only). Pipeline owns both rules:
+        # (1) partial caption suppressed while PMM owns the display
+        # (2) Gemini turn_complete final suppressed when its Korean is
+        #     a fragment-substring of a recently confirmed segment.
+        if pmm_room_state.enabled:
+            # Partial-broadcast gate: suppresses when PMM owns the
+            # caption (preview active), when the partial's Korean
+            # buffer is a tail of a recently-confirmed segment, or
+            # when it's an empty-Korean broadcast inside the post-
+            # confirm backup window AND fresh input hasn't yet
+            # landed. On the empty-Korean path, buffer the text so
+            # it can be replayed on the next fresh drive_interim —
+            # otherwise the out-of-order "English before Korean"
+            # case loses the text.
+            if partial:
+                if pmm_pipeline.should_suppress_partial_broadcast(clean_src):
+                    pmm_pipeline.maybe_remember_suppressed_broadcast(
+                        clean, clean_src, is_final=False
+                    )
+                    tail_match = bool(clean_src) and pmm_pipeline.should_suppress_gemini_final(clean_src)
+                    if tail_match:
+                        print(
+                            f"[PMM][gemini][skip-partial-continuation] "
+                            f"src='{clean_src[:50]}'"
+                        )
+                    _pmm_diag(
+                        "partial_suppressed",
+                        reason="tail" if tail_match else ("preview_owned_or_empty_src"),
+                        src_clip=clean_src[:60],
+                        text_clip=clean[:60],
+                    )
+                    return
+                _pmm_diag(
+                    "partial_allow",
+                    src_clip=clean_src[:60],
+                    text_clip=clean[:60],
+                )
+            # Final gate (not gated by `clean_src and` any more — the
+            # pipeline decides for both empty and non-empty src).
+            if not partial and pmm_pipeline.should_suppress_gemini_final(clean_src):
+                pmm_pipeline.maybe_remember_suppressed_broadcast(
+                    clean, clean_src, is_final=True
+                )
+                print(
+                    f"[PMM][gemini][skip-continuation] "
+                    f"src='{clean_src[:50]}'"
+                )
+                _pmm_diag(
+                    "final_suppressed",
+                    reason="tail_or_empty_src",
+                    src_clip=clean_src[:60],
+                    text_clip=clean[:60],
+                )
+                return
         reviewed_text: Optional[str] = None
         if not partial and clean_src:
             reviewed_text = await _reviewed_text_for_live(
@@ -4903,6 +5053,24 @@ async def ws_stt_gemini_live_translate(websocket: WebSocket):
             )
             if reviewed_text:
                 clean = reviewed_text
+        # Extend-after-commit / subset-suppress — Deepgram port.
+        # Applied ONLY to non-reviewed Gemini finals (when reviewed
+        # path kicked in above, PMM dedup via _last_broadcast_seg_id
+        # already handles rebroadcast prevention).
+        if not partial and pmm_room_state.enabled and not reviewed_text:
+            adjusted = pmm_pipeline.maybe_adjust_gemini_final(clean_src, clean)
+            if adjusted is not None:
+                if adjusted == "":
+                    print(
+                        f"[PMM][gemini][skip-final-dup-or-subset] "
+                        f"src='{clean_src[:50]}'"
+                    )
+                    return
+                print(
+                    f"[PMM][gemini][final-extension-delta] "
+                    f"delta='{adjusted[:60]}'"
+                )
+                clean = adjusted
         if not clean:
             return
         if not partial:
@@ -4917,6 +5085,17 @@ async def ws_stt_gemini_live_translate(websocket: WebSocket):
             "rev": 0,
             "seq": message_seq,
             "is_final": not partial,
+            "preview_epoch": preview_epoch,
+            # Match Deepgram's meta shape (see send_translation above):
+            # listeners can recover the source off the legacy
+            # `type: "translation"` payload. `clean_src` is the
+            # snapshotted pairing — may be empty when we cannot
+            # verify authorship. Empty is carried (rather than key
+            # dropped) so consumers can distinguish "known empty"
+            # from "key missing" and never fall back to the current
+            # Korean partial as a fabricated pairing.
+            "source_text": clean_src,
+            "source_lang": src_lang_full,
         }
         if not partial and reviewed_text:
             meta_payload.update(
@@ -4938,6 +5117,9 @@ async def ws_stt_gemini_live_translate(websocket: WebSocket):
             "mode": "realtime" if partial else "live",
             "text": clean,
             "seq": message_seq,
+            # Viewer pairing uses clean_src (the snapshot — honest
+            # about authorship). Pipeline-level fields (meta.source_text
+            # above) match for consistency.
             "src": {"text": clean_src, "lang": src_lang_full},
             "tgt": {"lang": tgt_lang_full},
             "meta": meta_payload.copy(),
@@ -4951,6 +5133,24 @@ async def ws_stt_gemini_live_translate(websocket: WebSocket):
             "meta": meta_payload.copy(),
         }
 
+        if not partial:
+            import datetime as _dt
+
+            ready_at = _dt.datetime.now(_dt.timezone.utc).isoformat(timespec="milliseconds")
+            for message in (live_msg_new, live_msg_legacy):
+                message["meta"]["finalization_reason"] = finalization_reason or "unknown"
+                message["meta"]["broadcast_ready_at"] = ready_at
+            if GEMINI_VIEWER_LATENCY_TRACE:
+                print(json.dumps({
+                    "event": "gemini_final_ready",
+                    "org_id": org_id,
+                    "room_id": room_id,
+                    "seq": message_seq,
+                    "rev": 0,
+                    "reason": finalization_reason or "unknown",
+                    "at": ready_at,
+                }, separators=(",", ":")))
+
         await _send_to_producer(live_msg_new)
         await _send_to_producer(live_msg_legacy)
         try:
@@ -4960,6 +5160,21 @@ async def ws_stt_gemini_live_translate(websocket: WebSocket):
             )
         except Exception as exc:
             print("[GEMINI-LIVE][broadcast][error]", exc)
+
+        # Record non-reviewed Gemini finals so the next arriving final
+        # can be deduped/extension-reduced against it.
+        if not partial and pmm_room_state.enabled and not reviewed_text:
+            pmm_pipeline.note_gemini_final_broadcast(clean_src, clean)
+        if not partial:
+            _pmm_diag(
+                "final_broadcast",
+                seq=seq,
+                mode=meta_payload.get("mode"),
+                reviewed=bool(reviewed_text),
+                src_clip=clean_src[:60],
+                text_clip=clean[:60],
+                finalization_reason=finalization_reason,
+            )
 
         if not partial and clean_src:
             try:
@@ -5008,38 +5223,151 @@ async def ws_stt_gemini_live_translate(websocket: WebSocket):
         except Exception as exc:
             print("[GEMINI-LIVE][audio-broadcast][error]", exc)
 
+    async def _broadcast_preview_clear(clear_seq: int, clear_epoch: int) -> None:
+        message = {
+            "type": "gemini_preview_clear",
+            "seq": clear_seq,
+            "previewEpoch": clear_epoch,
+            "orgId": org_id,
+            "roomId": room_id,
+        }
+        await _send_to_producer(message)
+        try:
+            await manager.broadcast_room(org_id, room_id, message)
+        except Exception as exc:
+            print("[GEMINI-LIVE][preview-clear][broadcast-error]", exc)
+
     async def _commit_output(reason: str) -> None:
-        nonlocal output_buffer, source_buffer, flush_task
-        text = output_buffer.strip()
+        nonlocal flush_task
+        text = _buffers.output.strip()
         if not text:
             return
-        src_text = source_buffer.strip()
-        output_buffer = ""
-        source_buffer = ""
+        # Use the SNAPSHOT (source_at_first_output) for every
+        # downstream decision — pipeline dedup, reviewed-text lookup,
+        # same-Korean dedup, AND the viewer's src label. The running
+        # buffer (buffers.source) can contain late or next-sentence
+        # Korean we cannot pair with this English; using it for the
+        # reviewed lookup can substitute a different segment's
+        # English for the one Gemini actually produced, and using
+        # it for drive_commit can confirm the wrong segment. The
+        # snapshot represents the Korean we observed BEFORE this
+        # sentence's English started, which is the best timing-based
+        # signal of correspondence the provider gives us. See the
+        # HandlerBuffers policy comment for the limits.
+        src_text = _buffers.source_at_first_output.strip()
+        _buffers.output = ""
+        # Clear source and open the post-commit boundary. Input
+        # fragments arriving in the boundary are still merged into
+        # `source` (so the viewer sees the Korean and PMM can
+        # drive_interim), but the next sentence's snapshot will NOT
+        # seed from them — the dispatcher resets source and snapshot
+        # on the first output of the new sentence. See the
+        # HandlerBuffers policy comment.
+        _buffers.source = ""
+        _buffers.source_at_first_output = ""
+        _buffers.has_output = False
+        _buffers.discard_input_until_output = True
+        # Cancel a PENDING idle flush task — but NOT if _commit_output
+        # was invoked BY that same idle flush. Cancelling the
+        # currently-running task would raise CancelledError at the
+        # next await point and abort the commit mid-flight (reviewed
+        # or Gemini final would never actually broadcast). Mirrors
+        # Deepgram's pending_task.cancel() cleanup at main.py:3633
+        # while adding the "only a DIFFERENT task" guard.
+        current_task = asyncio.current_task()
+        if (
+            flush_task
+            and flush_task is not current_task
+            and not flush_task.done()
+        ):
+            flush_task.cancel()
         flush_task = None
-        print(f"[GEMINI-LIVE][commit][{reason}] '{text[:80]}'")
-        await _broadcast_translation(text, partial=False, src_text=src_text)
+        if GEMINI_VIEWER_LATENCY_TRACE:
+            import datetime as _dt
+
+            print(json.dumps({
+                "event": "gemini_final_commit_requested",
+                "org_id": org_id,
+                "room_id": room_id,
+                "next_seq": seq + 1,
+                "rev": 0,
+                "reason": reason,
+                "at": _dt.datetime.now(_dt.timezone.utc).isoformat(timespec="milliseconds"),
+            }, separators=(",", ":")))
+        # PMM commit-drive — feed the finalized Korean to PMM. If PMM
+        # confirmed a segment (or had a preview on screen), the reviewed
+        # English final has already been broadcast and we must NOT also
+        # broadcast Gemini's live final for the same sentence. Returns
+        # True when the Gemini final should be suppressed.
+        pmm_handled = await pmm_pipeline.drive_commit(src_text)
+        if pmm_handled:
+            probe.emit_and_reset()
+            return
+        await _broadcast_translation(
+            text,
+            partial=False,
+            src_text=src_text,
+            finalization_reason=reason,
+        )
         probe.emit_and_reset()
 
-    def _schedule_idle_flush(delay: float = 1.0) -> None:
+    def _schedule_idle_flush(delay: Optional[float] = None) -> None:
         nonlocal flush_task
         if flush_task and not flush_task.done():
             flush_task.cancel()
-        snapshot = output_buffer
+        snapshot = _buffers.output
+        effective_delay = (
+            GEMINI_LIVE_IDLE_FLUSH_MS / 1000.0
+            if delay is None
+            else max(0.0, delay)
+        )
+        grace_delay = GEMINI_LIVE_MID_SENTENCE_GRACE_MS / 1000.0
 
         async def _flush_if_idle() -> None:
             try:
-                await asyncio.sleep(delay)
-                if output_buffer and output_buffer == snapshot:
-                    await _commit_output("idle")
+                # Base idle window. If output moved during it, a new
+                # schedule call (from the fresh output_transcript) has
+                # already cancelled this task; we just exit.
+                await asyncio.sleep(effective_delay)
+                if not (_buffers.output and _buffers.output == snapshot):
+                    return
+                # Buffer is stable. If it ends on a sentence boundary
+                # (period / question / exclamation, CJK-aware), commit
+                # now — same behavior as before this fix. Mid-sentence
+                # buffers get one bounded grace window for Gemini's
+                # stream to continue. Hard cap total = IDLE + GRACE.
+                # Replay 2026-11-26: seq 2-16 mid-sentence finals all
+                # carried reason='idle'; grace targets that path.
+                if (
+                    grace_delay > 0
+                    and not _english_ends_on_sentence_boundary(_buffers.output)
+                ):
+                    await asyncio.sleep(grace_delay)
+                    # Recheck: if output moved during the grace, the
+                    # fresh output_transcript already rescheduled us —
+                    # exit without committing. Otherwise, commit the
+                    # mid-sentence buffer (bounded wait complete; no
+                    # text held indefinitely, nothing lost).
+                    if not (_buffers.output and _buffers.output == snapshot):
+                        return
+                await _commit_output("idle")
             except asyncio.CancelledError:
                 pass
 
         flush_task = asyncio.create_task(_flush_if_idle())
 
     async def _send_pcm16(pcm16: bytes) -> None:
-        if pcm16:
-            await gemini.send(gemini_audio_message(pcm16))
+        if not pcm16:
+            return
+        # Session.send returns False for benign transient drops (rotation in
+        # flight, GoAway observed, session closed). We do NOT retry: a replay
+        # could duplicate a frame already applied before the old WS closed.
+        # If the session has permanently closed, raise to end the sender
+        # task cleanly; otherwise continue — a planned rotation must NOT
+        # terminate the audio stream.
+        delivered = await session.send(gemini_audio_message(pcm16))
+        if not delivered and session.closed:
+            raise RuntimeError("gemini session closed")
 
     async def from_client_to_gemini() -> None:
         nonlocal last_audio_touch_ts, total_audio_bytes
@@ -5084,67 +5412,48 @@ async def ws_stt_gemini_live_translate(websocket: WebSocket):
         finally:
             closed.set()
 
+    def _cancel_flush_on_interrupted() -> None:
+        nonlocal preview_epoch
+        if flush_task and not flush_task.done():
+            flush_task.cancel()
+        clear_epoch = preview_epoch
+        preview_epoch += 1
+        asyncio.create_task(_broadcast_preview_clear(seq + 1, clear_epoch))
+
+    # PMM tap: intercept stt.partial messages flowing to the producer so
+    # Gemini's Korean input-transcript partials can drive PMM's interim
+    # path. Non-stt.partial messages pass through unchanged.
+    async def _send_to_producer_pmm_tap(message: dict[str, Any]) -> None:
+        if pmm_room_state.enabled and message.get("type") == "stt.partial":
+            korean_text = (message.get("text") or "").strip()
+            if korean_text:
+                await pmm_pipeline.drive_interim(korean_text)
+        await _send_to_producer(message)
+
+    callbacks = build_gemini_handler_callbacks(
+        _buffers,
+        send_to_producer=_send_to_producer_pmm_tap,
+        broadcast_translation=lambda text, partial, src: _broadcast_translation(
+            text, partial=partial, src_text=src
+        ),
+        broadcast_audio=_broadcast_audio,
+        commit_output=_commit_output,
+        on_interrupted=_cancel_flush_on_interrupted,
+        is_closed=closed.is_set,
+        schedule_idle_flush=_schedule_idle_flush,
+    )
+
     async def from_gemini_to_server() -> None:
-        nonlocal output_buffer, source_buffer
+        # Delegates to the SAME dispatch function the tests call, and uses
+        # the SAME callbacks builder — so handler wiring and test wiring
+        # cannot diverge in either direction.
         try:
-            async for raw in gemini:
-                try:
-                    event = json.loads(raw)
-                except Exception:
-                    continue
-
-                if event.get("error"):
-                    error = event.get("error")
-                    message = error.get("message") if isinstance(error, dict) else str(error)
-                    await _send_to_producer(
-                        {
-                            "type": "error",
-                            "message": message or "Gemini Live Translate error",
-                        }
-                    )
-                    break
-
-                content = parse_gemini_server_content(event)
-                if content.interrupted:
-                    output_buffer = ""
-                    source_buffer = ""
-                    if flush_task and not flush_task.done():
-                        flush_task.cancel()
-
-                if content.input_transcript:
-                    source_buffer = merge_gemini_transcript(
-                        source_buffer,
-                        content.input_transcript,
-                    )
-                    await _send_to_producer(
-                        {"type": "stt.partial", "text": source_buffer.strip()}
-                    )
-
-                if content.output_transcript:
-                    output_buffer = merge_gemini_transcript(
-                        output_buffer,
-                        content.output_transcript,
-                    )
-                    await _broadcast_translation(
-                        output_buffer,
-                        partial=True,
-                        src_text=source_buffer,
-                    )
-                    _schedule_idle_flush()
-
-                for audio_data in content.audio_chunks:
-                    await _broadcast_audio(audio_data)
-
-                if content.turn_complete:
-                    await _commit_output("turn_complete")
-        except Exception as exc:
+            await run_gemini_recovery_dispatch(session, callbacks)
+        except Exception as exc:  # pragma: no cover — defensive
             if not closed.is_set():
                 print("[GEMINI-LIVE][gemini->server][error]", exc)
-                await _send_to_producer(
-                    {
-                        "type": "error",
-                        "message": f"Gemini Live Translate disconnected: {str(exc)[:180]}",
-                    }
+                await callbacks.send_error(
+                    f"Gemini Live Translate disconnected: {str(exc)[:180]}"
                 )
         finally:
             closed.set()
@@ -5169,11 +5478,10 @@ async def ws_stt_gemini_live_translate(websocket: WebSocket):
             await asyncio.wait_for(_commit_output("shutdown"), timeout=3.0)
         except Exception:
             pass
-        if gemini is not None:
-            try:
-                await asyncio.wait_for(gemini.close(), timeout=3.0)
-            except Exception:
-                pass
+        try:
+            await session.close()
+        except Exception:
+            pass
         manager.note_host_disconnected(websocket)
         if total_audio_bytes > 0:
             audio_secs = total_audio_bytes / _GEMINI_LIVE_TRANSLATE_BYTES_PER_SECOND

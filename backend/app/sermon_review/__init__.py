@@ -38,8 +38,28 @@ from .validation import (
     validate_pre_translated_replacement_workbook,
     validate_workbook,
 )
-from .xlsx_export import build_xlsx
-from .xlsx_import import ImportReadError, read_workbook
+
+# xlsx symbols are loaded lazily via PEP 562 __getattr__ below so
+# `from app.sermon_review.progressive_matcher import ...` (and other
+# non-xlsx submodule paths) do NOT drag in the openpyxl dependency.
+# External callers that use `from app.sermon_review import build_xlsx`
+# / `read_workbook` / `ImportReadError` continue to work unchanged.
+
+
+def __getattr__(name: str):
+    # Keep the public API working while deferring the openpyxl import
+    # until the symbol is actually referenced. Lets test paths that
+    # touch only progressive_matcher / lookup / models skip the xlsx
+    # import chain entirely.
+    if name == "build_xlsx":
+        from .xlsx_export import build_xlsx as _f
+        return _f
+    if name in {"ImportReadError", "read_workbook"}:
+        from .xlsx_import import ImportReadError as _err, read_workbook as _rw
+        if name == "ImportReadError":
+            return _err
+        return _rw
+    raise AttributeError(f"module {__name__!r} has no attribute {name!r}")
 
 __all__ = [
     "COLUMNS",

@@ -5,6 +5,11 @@ import { sendEmailVerification } from "firebase/auth";
 import QRCode from "qrcode";
 
 import TranslationBox, { type TranslationEngine } from "../../../components/TranslationBox";
+import {
+  DEFAULT_TRANSLATION_ENGINE,
+  loadStoredEngine,
+  storeEngine,
+} from "../../../lib/translationEnginePreference";
 import SttKeytermsEditor from "../../../components/SttKeytermsEditor";
 import { useAuth } from "../../../lib/authContext";
 import { getFirebaseClient, skipEmailVerification } from "../../../lib/firebaseClient";
@@ -337,7 +342,19 @@ export default function HostChurchPage() {
   const [serviceKey, setServiceKey] = useState("");
   const [sourceLang, setSourceLang] = useState("ko");
   const [targetLang, setTargetLang] = useState("en");
-  const [translationEngine, setTranslationEngine] = useState<TranslationEngine>("deepgram");
+  // Initial render must match on server and client to avoid React
+  // hydration mismatch, so we start at the SSR-safe default and sync from
+  // localStorage in a post-mount effect below.
+  const [translationEngine, setTranslationEngine] = useState<TranslationEngine>(
+    DEFAULT_TRANSLATION_ENGINE,
+  );
+  useEffect(() => {
+    if (typeof window === "undefined") return;
+    const stored = loadStoredEngine(window.localStorage);
+    if (stored !== null) {
+      setTranslationEngine(stored);
+    }
+  }, []);
   const [translationEngineListening, setTranslationEngineListening] = useState(false);
   const [savingLanguagePair, setSavingLanguagePair] = useState(false);
   const [languagePairSavedAt, setLanguagePairSavedAt] = useState<number | null>(null);
@@ -2825,7 +2842,14 @@ export default function HostChurchPage() {
                           <span style={{ color: BC.blush }}>Engine</span>
                           <select
                             value={translationEngine}
-                            onChange={(e) => setTranslationEngine(e.target.value as TranslationEngine)}
+                            onChange={(e) => {
+                              const next = e.target.value as TranslationEngine;
+                              setTranslationEngine(next);
+                              storeEngine(
+                                typeof window !== "undefined" ? window.localStorage : null,
+                                next,
+                              );
+                            }}
                             disabled={translationEngineListening}
                             style={{
                               background: "transparent",

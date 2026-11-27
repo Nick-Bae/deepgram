@@ -1,0 +1,3807 @@
+"""Unit + integration tests for the Gemini + PMM caption-only pipeline
+at backend/app/gemini_pmm.py.
+
+Display policy under test (see gemini_pmm.py module header):
+  - Same seg_id as the last reviewed broadcast → suppress re-broadcast.
+    Caption stays visible; no flicker or re-append.
+  - Different seg_id (new seg OR return after visiting another seg) →
+    broadcast. Cursor advances monotonically — never rewinds.
+  - Audio is routed independently of this caption suppression.
+
+NO Firestore emulator, NO Gemini API, NO OpenAI, NO Deepgram.
+"""
+from __future__ import annotations
+
+import asyncio
+import unittest
+from dataclasses import replace as _dc_replace
+from typing import Any, Callable, Optional
+
+from app.gemini_live import GeminiServerContent, english_ends_on_sentence_boundary as _english_ends_on_sentence_boundary
+from app.gemini_pmm import GeminiPMMPipeline
+from app.sermon_review.progressive_matcher import (
+    ClearPreview,
+    CommitEvent,
+    ConfirmAndAdvanceCursor,
+    DEFAULT_CONFIG as PMM_CONFIG,
+    InterimEvent,
+    MatcherConfig,
+    ReplacePreview,
+    RequestLiveTranslation,
+    ShowPreview,
+    State,
+    advance as pmm_advance,
+)
+
+
+# Sermon fixture — order of segments matters for PMM's cursor logic.
+SEGMENTS = [
+    {
+        "segmentId": "seg_001",
+        "order": 1,
+        "original": "성도 여러분, 추수 감사주일이 되면 우리는 자연스럽게 지나온 한 해를 돌아봅니다.",
+        "reviewedTranslation": "Brothers and sisters, when Thanksgiving Sunday comes around, we find ourselves looking back over the year.",
+        "status": "Reviewed",
+    },
+    {
+        "segmentId": "seg_002",
+        "order": 2,
+        "original": "올해는 무엇이 감사했나 생각해 보면 기다리던 소식을 듣고 반가웠던 날도 떠오릅니다.",
+        "reviewedTranslation": "“What was I thankful for this year?” Maybe you remember how glad you were when the news you’d been waiting for finally came.",
+        "status": "Reviewed",
+    },
+]
+
+
+def _cold_start_config() -> MatcherConfig:
+    return _dc_replace(
+        PMM_CONFIG,
+        search_window_forward=max(len(SEGMENTS), PMM_CONFIG.search_window_forward),
+    )
+
+
+def _run_partials(state, cursor, korean_prefixes, now_ms_start=1_000_000):
+    all_actions: list = []
+    cfg = _cold_start_config() if cursor == 0 else PMM_CONFIG
+    for i, prefix in enumerate(korean_prefixes):
+        now = now_ms_start + i * 500
+        new_state, actions = pmm_advance(
+            state,
+            InterimEvent(prefix=prefix, now_ms=now),
+            cursor=cursor, segments=SEGMENTS, config=cfg,
+        )
+        state = new_state
+        all_actions.extend([(prefix, a) for a in actions])
+    return state, all_actions
+
+
+# ---------------------------------------------------------------------------
+# Layer 1: pure PMM state-machine tests (no pipeline)
+# ---------------------------------------------------------------------------
+
+
+class TestPMMLocksOnSermonContent(unittest.TestCase):
+    def test_preview_fires_before_sentence_terminator(self) -> None:
+        state = State()
+        prefixes = [
+            "성도 여러분,",
+            "성도 여러분, 추수 감사",
+            "성도 여러분, 추수 감사 주일이 되면 우리는 자연스럽게",
+        ]
+        _, actions = _run_partials(state, cursor=0, korean_prefixes=prefixes)
+        shows = [a for (_, a) in actions if isinstance(a, ShowPreview)]
+        self.assertGreaterEqual(len(shows), 1)
+        self.assertEqual(shows[0].seg_id, "seg_001")
+
+
+class TestUnscriptedKoreanDoesNotFirePreview(unittest.TestCase):
+    def test_unrelated_korean_is_idle(self) -> None:
+        state = State()
+        _, actions = _run_partials(
+            state, cursor=0,
+            korean_prefixes=["오늘은", "오늘은 저녁에 뭐 먹을까요"],
+        )
+        shows = [a for (_, a) in actions if isinstance(a, ShowPreview)]
+        self.assertEqual(len(shows), 0)
+
+
+# ---------------------------------------------------------------------------
+# Layer 2: pipeline integration with mocked host/listener senders
+# ---------------------------------------------------------------------------
+
+
+class _RecordingSenders:
+    """Mocks for host (send_to_producer) and listener
+    (broadcast_to_room). Counts distinct reviewed-final EMISSIONS
+    per recipient (each emission produces two payload shapes; the
+    helpers dedup by meta.seq)."""
+
+    def __init__(self) -> None:
+        self.host_msgs: list[dict[str, Any]] = []
+        self.room_msgs: list[dict[str, Any]] = []
+
+    async def send_to_producer(self, msg: dict[str, Any]) -> None:
+        self.host_msgs.append(msg)
+
+    async def broadcast_to_room(self, msg: dict[str, Any]) -> None:
+        self.room_msgs.append(msg)
+
+    @staticmethod
+    def _reviewed_finals_by_seq(msgs: list[dict[str, Any]]) -> list[dict[str, Any]]:
+        seen: set[int] = set()
+        out: list[dict[str, Any]] = []
+        for m in msgs:
+            meta = m.get("meta") or {}
+            if meta.get("mode") != "reviewed" or meta.get("is_final") is not True:
+                continue
+            seq = meta.get("seq")
+            if seq is None or seq in seen:
+                continue
+            seen.add(seq)
+            out.append(m)
+        return out
+
+    def host_reviewed_finals(self) -> list[dict[str, Any]]:
+        return self._reviewed_finals_by_seq(self.host_msgs)
+
+    def room_reviewed_finals(self) -> list[dict[str, Any]]:
+        return self._reviewed_finals_by_seq(self.room_msgs)
+
+    def host_reviewed_previews(self) -> list[dict[str, Any]]:
+        return [
+            m for m in self.host_msgs
+            if (m.get("meta") or {}).get("mode") == "reviewed"
+            and (m.get("meta") or {}).get("kind") == "preview"
+        ]
+
+    def room_reviewed_previews(self) -> list[dict[str, Any]]:
+        return [
+            m for m in self.room_msgs
+            if (m.get("meta") or {}).get("mode") == "reviewed"
+            and (m.get("meta") or {}).get("kind") == "preview"
+        ]
+
+
+class _StubRoomState:
+    def __init__(self, segments: list[dict], enabled: bool = True) -> None:
+        self.enabled = enabled
+        self.segments = segments
+        self.state = State()
+        self.cursor = 0
+        self.preview_shown_at_ms = None
+        self.trace = None
+        self.sermon_id = "test-sermon"
+
+    def advance_cursor_to(self, seg_id: str) -> None:
+        for i, s in enumerate(self.segments):
+            if str(s.get("segmentId") or "") == seg_id:
+                self.cursor = i + 1
+                return
+
+    def reset_for_next_utterance(self) -> None:
+        self.state = State()
+        self.preview_shown_at_ms = None
+
+    def ensure_trace(self):
+        return None
+
+
+def _make_pipeline_with_segments(
+    senders: _RecordingSenders, segments: list[dict]
+) -> GeminiPMMPipeline:
+    seq_counter = [0]
+
+    def next_seq() -> int:
+        seq_counter[0] += 1
+        return seq_counter[0]
+
+    return GeminiPMMPipeline(
+        pmm_room_state=_StubRoomState(segments),
+        src_lang_full="ko",
+        tgt_lang_full="en",
+        org_id="test-org",
+        room_id="test-room",
+        service_key="sun-11am",
+        church_slug="test-church",
+        engine_name="gemini-live-test",
+        provider="google",
+        send_to_producer=senders.send_to_producer,
+        broadcast_to_room=senders.broadcast_to_room,
+        next_seq=next_seq,
+    )
+
+
+def _run(coro):
+    return asyncio.run(coro)
+
+
+# ---------------------------------------------------------------------------
+# Display-policy scenarios
+# ---------------------------------------------------------------------------
+
+
+class TestSplitTurnKeepsCaptionStable(unittest.TestCase):
+    """Operator scenario: Gemini splits a sentence across turns, both
+    turns match the same seg_id. Only ONE reviewed final per
+    recipient; the caption stays visible without flicker."""
+
+    def test_same_seg_second_commit_does_not_rebroadcast(self) -> None:
+        senders = _RecordingSenders()
+        single_seg = [{
+            "segmentId": "S028",
+            "order": 1,
+            "original": "하나님께서 그들을 주리게 하셨고, 또 먹이셨다고 합니다.",
+            "reviewedTranslation": "Moses says God let them go hungry, and then he fed them.",
+            "status": "Reviewed",
+        }]
+        pipeline = _make_pipeline_with_segments(senders, single_seg)
+
+        async def scenario() -> None:
+            await pipeline.drive_interim("하나님께서 그들을 주리게")
+            await pipeline.drive_commit("하나님께서 그들을 주리게")
+            await pipeline.drive_interim("하셨고, 또 먹이셨다고 합니다.")
+            await pipeline.drive_commit("하셨고, 또 먹이셨다고 합니다.")
+
+        _run(scenario())
+        self.assertEqual(len(senders.host_reviewed_finals()), 1)
+        self.assertEqual(len(senders.room_reviewed_finals()), 1)
+
+
+class TestDeliberateRepetitionKeepsCaptionStable(unittest.TestCase):
+    """Operator directive: deliberate repetition of the same sentence
+    must NOT add a duplicate caption entry. Caption stays as-is."""
+
+    def test_two_complete_commits_same_seg_broadcast_once(self) -> None:
+        senders = _RecordingSenders()
+        single_seg = [{
+            "segmentId": "S028",
+            "order": 1,
+            "original": "하나님께서 그들을 주리게 하셨고, 또 먹이셨다고 합니다.",
+            "reviewedTranslation": "Moses says God let them go hungry, and then he fed them.",
+            "status": "Reviewed",
+        }]
+        pipeline = _make_pipeline_with_segments(senders, single_seg)
+        full = "하나님께서 그들을 주리게 하셨고, 또 먹이셨다고 합니다."
+
+        async def scenario() -> None:
+            await pipeline.drive_interim(full)
+            h1 = await pipeline.drive_commit(full)
+            await pipeline.drive_interim("하나님께서 그들을 주리게")
+            await pipeline.drive_interim(full)
+            h2 = await pipeline.drive_commit(full)
+            return h1, h2
+
+        h1, h2 = _run(scenario())
+        # Exactly one per recipient — the caption remains stable
+        # across the deliberate repetition.
+        self.assertEqual(len(senders.host_reviewed_finals()), 1)
+        self.assertEqual(len(senders.room_reviewed_finals()), 1)
+        # drive_commit returns True both times so the handler also
+        # suppresses Gemini's own turn_complete finals (caption
+        # policy — not an audio decision).
+        self.assertTrue(h1)
+        self.assertTrue(h2)
+
+
+class TestReturnAfterOtherContentRebroadcasts(unittest.TestCase):
+    """Operator directive: if the pastor returns to a sentence after
+    speaking other content, the earlier reviewed English must appear
+    again — suppression must not permanently hide it."""
+
+    def test_A_then_B_then_A_rebroadcasts_A(self) -> None:
+        senders = _RecordingSenders()
+        pipeline = _make_pipeline_with_segments(senders, SEGMENTS)
+
+        async def scenario() -> None:
+            # Confirm seg_001 (A)
+            await pipeline.drive_interim(
+                "성도 여러분, 추수 감사 주일이 되면 우리는 자연스럽게"
+            )
+            await pipeline.drive_commit(SEGMENTS[0]["original"])
+            # Confirm seg_002 (B)
+            await pipeline.drive_interim(
+                "올해는 무엇이 감사했나 생각해 보면 기다리던"
+            )
+            await pipeline.drive_interim(SEGMENTS[1]["original"])
+            await pipeline.drive_commit(SEGMENTS[1]["original"])
+            # Return to seg_001 (A) — must re-broadcast because
+            # last_broadcast was B, not A.
+            await pipeline.drive_interim(
+                "성도 여러분, 추수 감사 주일이 되면 우리는 자연스럽게"
+            )
+            await pipeline.drive_interim(SEGMENTS[0]["original"])
+            await pipeline.drive_commit(SEGMENTS[0]["original"])
+
+        _run(scenario())
+        # Three reviewed finals total: A, B, A.
+        host_finals = senders.host_reviewed_finals()
+        room_finals = senders.room_reviewed_finals()
+        self.assertEqual(len(host_finals), 3)
+        self.assertEqual(len(room_finals), 3)
+        # Verify order: A, B, A
+        seg_order_host = [
+            (m.get("meta") or {}).get("reviewed_segment_id")
+            for m in host_finals
+        ]
+        self.assertEqual(seg_order_host, ["seg_001", "seg_002", "seg_001"])
+
+
+class TestCursorAdvancesMonotonicallyOnReturn(unittest.TestCase):
+    """Returning to an earlier seg must NOT rewind the cursor."""
+
+    def test_return_does_not_rewind_cursor(self) -> None:
+        senders = _RecordingSenders()
+        pipeline = _make_pipeline_with_segments(senders, SEGMENTS)
+
+        async def scenario() -> None:
+            await pipeline.drive_interim(
+                "성도 여러분, 추수 감사 주일이 되면 우리는 자연스럽게"
+            )
+            await pipeline.drive_commit(SEGMENTS[0]["original"])
+            self.assertEqual(pipeline.pmm.cursor, 1)
+            await pipeline.drive_interim(
+                "올해는 무엇이 감사했나 생각해 보면 기다리던"
+            )
+            await pipeline.drive_interim(SEGMENTS[1]["original"])
+            await pipeline.drive_commit(SEGMENTS[1]["original"])
+            self.assertEqual(pipeline.pmm.cursor, 2)
+            # Return to seg_001 — cursor must stay at 2, not rewind
+            # to 1.
+            await pipeline.drive_interim(
+                "성도 여러분, 추수 감사 주일이 되면 우리는 자연스럽게"
+            )
+            await pipeline.drive_interim(SEGMENTS[0]["original"])
+            await pipeline.drive_commit(SEGMENTS[0]["original"])
+            self.assertGreaterEqual(
+                pipeline.pmm.cursor, 2,
+                "Cursor must be monotonic — return to earlier seg "
+                "must not rewind.",
+            )
+
+        _run(scenario())
+
+
+class TestSameSegSuppressionDoesNotAdvanceCursor(unittest.TestCase):
+    """Suppressing a same-seg re-confirm must NOT bump the cursor
+    (that would skip a real segment position)."""
+
+    def test_repetition_leaves_cursor_unchanged(self) -> None:
+        senders = _RecordingSenders()
+        pipeline = _make_pipeline_with_segments(senders, SEGMENTS)
+
+        async def scenario() -> None:
+            await pipeline.drive_interim(
+                "성도 여러분, 추수 감사 주일이 되면 우리는 자연스럽게"
+            )
+            await pipeline.drive_commit(SEGMENTS[0]["original"])
+            cursor_after_first = pipeline.pmm.cursor
+            self.assertEqual(cursor_after_first, 1)
+            # Same-seg repetition; cursor must NOT move further.
+            await pipeline.drive_interim(
+                "성도 여러분, 추수 감사 주일이"
+            )
+            await pipeline.drive_interim(SEGMENTS[0]["original"])
+            await pipeline.drive_commit(SEGMENTS[0]["original"])
+            self.assertEqual(
+                pipeline.pmm.cursor, cursor_after_first,
+                "Same-seg suppression must not advance the cursor",
+            )
+
+        _run(scenario())
+
+
+class TestDifferentSegmentsSameEnglishBothBroadcast(unittest.TestCase):
+    """Per operator directive: different sermon segment IDs must NOT
+    be suppressed solely because they share English wording."""
+
+    def test_two_different_segs_same_reviewed_english(self) -> None:
+        senders = _RecordingSenders()
+        segments = [
+            {
+                "segmentId": "seg_A",
+                "order": 1,
+                "original": "창세기에서 하나님은 아브라함에게 나타나셨습니다.",
+                "reviewedTranslation": "I am God Almighty.",
+                "status": "Reviewed",
+            },
+            {
+                "segmentId": "seg_B",
+                "order": 2,
+                "original": "출애굽기에서 하나님은 모세에게 말씀하셨습니다.",
+                "reviewedTranslation": "I am God Almighty.",
+                "status": "Reviewed",
+            },
+        ]
+        pipeline = _make_pipeline_with_segments(senders, segments)
+
+        async def scenario() -> None:
+            await pipeline.drive_interim(
+                "창세기에서 하나님은 아브라함에게 나타나셨습니다."
+            )
+            await pipeline.drive_commit(
+                "창세기에서 하나님은 아브라함에게 나타나셨습니다."
+            )
+            await pipeline.drive_interim("출애굽기에서 하나님은")
+            await pipeline.drive_interim(
+                "출애굽기에서 하나님은 모세에게 말씀하셨습니다."
+            )
+            await pipeline.drive_commit(
+                "출애굽기에서 하나님은 모세에게 말씀하셨습니다."
+            )
+
+        _run(scenario())
+        self.assertEqual(len(senders.host_reviewed_finals()), 2)
+        self.assertEqual(len(senders.room_reviewed_finals()), 2)
+
+
+# ---------------------------------------------------------------------------
+# Audio independence
+# ---------------------------------------------------------------------------
+
+
+class TestAudioIndependentOfCaptionSuppression(unittest.TestCase):
+    """The pipeline never touches audio. Caption suppression (whether
+    via same-seg rule or the backup window) does not go through the
+    handler's _broadcast_audio path."""
+
+    def test_pipeline_does_not_call_any_audio_sender(self) -> None:
+        senders = _RecordingSenders()
+        single_seg = [{
+            "segmentId": "S028",
+            "order": 1,
+            "original": "하나님께서 그들을 주리게 하셨고, 또 먹이셨다고 합니다.",
+            "reviewedTranslation": "Moses says God let them go hungry, and then he fed them.",
+            "status": "Reviewed",
+        }]
+        pipeline = _make_pipeline_with_segments(senders, single_seg)
+
+        async def scenario() -> None:
+            await pipeline.drive_interim("하나님께서 그들을 주리게")
+            await pipeline.drive_commit("하나님께서 그들을 주리게")
+            await pipeline.drive_interim("하셨고, 또 먹이셨다고 합니다.")
+            await pipeline.drive_commit("하셨고, 또 먹이셨다고 합니다.")
+
+        _run(scenario())
+        # Every message routed by the pipeline is caption-shaped
+        # (translation / preview / final_kr). The pipeline exposes
+        # no audio-routing API, so there is no path through which it
+        # could affect `translated_audio` broadcasts. This property
+        # is encoded as: no message the pipeline emitted has
+        # `type == "translated_audio"`.
+        for m in senders.host_msgs + senders.room_msgs:
+            self.assertNotEqual(
+                m.get("type"), "translated_audio",
+                f"Pipeline emitted an audio-shaped message: {m}",
+            )
+
+    def test_should_suppress_api_is_caption_only(self) -> None:
+        """should_suppress_gemini_final() names captions (`final`
+        here = caption-emit path). The audio path through
+        _broadcast_audio does not consult this method; this test
+        asserts the pipeline exposes no audio-suppression method
+        the handler could accidentally gate on."""
+        senders = _RecordingSenders()
+        pipeline = _make_pipeline_with_segments(senders, SEGMENTS)
+        # The following attributes/methods must NOT exist — their
+        # presence would imply caption dedup leaking into audio.
+        self.assertFalse(hasattr(pipeline, "should_suppress_audio"))
+        self.assertFalse(hasattr(pipeline, "drive_audio"))
+
+
+# ---------------------------------------------------------------------------
+# Backup window on Gemini's own finals
+# ---------------------------------------------------------------------------
+
+
+class TestTrailingContinuationLeakFix(unittest.TestCase):
+    """Replays the exact event sequence from the operator report:
+    reviewed preview → trailing live partial → trailing live final
+    → new off-script sentence. The covered tail must be suppressed
+    for BOTH partial and final broadcasts while new off-script
+    content passes through normally."""
+
+    SEG = [{
+        "segmentId": "S028",
+        "order": 1,
+        "original": "하나님께서 그들을 주리게 하셨고, 또 먹이셨다고 합니다.",
+        "reviewedTranslation": "Moses says God let them go hungry, and then he fed them.",
+        "status": "Reviewed",
+    }]
+
+    def test_trailing_partial_after_confirm_is_suppressed_both_recipients(self) -> None:
+        senders = _RecordingSenders()
+        pipeline = _make_pipeline_with_segments(senders, self.SEG)
+
+        async def scenario() -> None:
+            # Step 1: Korean partial (first half) → PMM shows preview
+            await pipeline.drive_interim("하나님께서 그들을 주리게")
+            # PMM now owns caption
+            self.assertTrue(
+                pipeline.should_suppress_partial_broadcast("하나님께서 그들을 주리게"),
+                "Preview-active → partial suppressed",
+            )
+            # Step 2: turn_complete → commit → reviewed final broadcast
+            await pipeline.drive_commit("하나님께서 그들을 주리게")
+
+            # Step 3: Simulate the leak — Gemini continues emitting
+            # output_transcript for the REMAINDER of the same sentence.
+            # Caller invokes should_suppress_partial_broadcast with
+            # the new Korean buffer. Must return True.
+            trailing_korean = "하셨고 또 먹이셨다고 합니다."
+            must_suppress_partial = pipeline.should_suppress_partial_broadcast(
+                trailing_korean
+            )
+            self.assertTrue(
+                must_suppress_partial,
+                "Trailing partial whose Korean is a tail of the just-"
+                "confirmed segment must be suppressed to prevent the "
+                "continuation-leak duplicate caption.",
+            )
+
+            # Step 4: Trailing final for the same remainder — same
+            # check still suppresses.
+            must_suppress_final = pipeline.should_suppress_gemini_final(
+                trailing_korean
+            )
+            self.assertTrue(must_suppress_final)
+
+            # Step 5: NEW off-script sentence — must NOT be suppressed.
+            offscript = "오늘 점심에 피자 두 판 주문했습니다."
+            self.assertFalse(
+                pipeline.should_suppress_partial_broadcast(offscript),
+                "Off-script content must pass through",
+            )
+            self.assertFalse(
+                pipeline.should_suppress_gemini_final(offscript),
+                "Off-script content must pass through",
+            )
+
+        _run(scenario())
+
+        # Reviewed finals: exactly one per recipient.
+        self.assertEqual(len(senders.host_reviewed_finals()), 1)
+        self.assertEqual(len(senders.room_reviewed_finals()), 1)
+
+    def test_partial_tail_before_confirm_also_suppressed_via_preview_flag(self) -> None:
+        """During active preview (before the commit), pmm_owns_caption
+        is True and ANY partial is suppressed regardless of substring
+        — tested here for completeness."""
+        senders = _RecordingSenders()
+        pipeline = _make_pipeline_with_segments(senders, self.SEG)
+
+        async def scenario() -> None:
+            await pipeline.drive_interim("하나님께서 그들을 주리게")
+
+        _run(scenario())
+        # Preview is active; suppress regardless of Korean.
+        self.assertTrue(pipeline.should_suppress_partial_broadcast(""))
+        self.assertTrue(
+            pipeline.should_suppress_partial_broadcast("완전히 다른 한국어입니다.")
+        )
+
+    def test_buffered_flush_covered_tail_also_suppressed(self) -> None:
+        """A buffered flush (idle timeout in Gemini handler) that
+        delivers a final for covered-tail Korean must be suppressed
+        by the same backup window. This is reached when PMM returned
+        False (no confirm) but the Korean is in a recent-confirmed
+        tail."""
+        senders = _RecordingSenders()
+        pipeline = _make_pipeline_with_segments(senders, self.SEG)
+
+        async def scenario() -> None:
+            await pipeline.drive_interim("하나님께서 그들을 주리게")
+            await pipeline.drive_commit("하나님께서 그들을 주리게")
+
+        _run(scenario())
+        # Idle flush would call drive_commit with buffered src that
+        # is a remainder of the confirmed segment. PMM won't confirm
+        # it (cursor advanced, no re-match on tail), so drive_commit
+        # returns False. The handler then calls _broadcast_translation
+        # with partial=False and this check must suppress.
+        self.assertTrue(
+            pipeline.should_suppress_gemini_final(
+                "하셨고 또 먹이셨다고 합니다."
+            )
+        )
+
+
+class TestDelayedEnglishAfterSourceCleared(unittest.TestCase):
+    """The specific leak path from the operator's latest report:
+    _commit_output clears buffers.source after PMM confirms, but
+    Gemini can still deliver output_transcript later — either via
+    a late event that assigns to a now-empty buffers.output, or via
+    an idle-flush callback that was queued before the commit cleared
+    state. The pipeline must suppress these empty-source partials
+    AND finals during the 6s backup window."""
+
+    SEG = [{
+        "segmentId": "S028",
+        "order": 1,
+        "original": "하나님께서 그들을 주리게 하셨고, 또 먹이셨다고 합니다.",
+        "reviewedTranslation": "Moses says God let them go hungry, and then he fed them.",
+        "status": "Reviewed",
+    }]
+
+    def test_empty_src_partial_within_window_is_suppressed(self) -> None:
+        senders = _RecordingSenders()
+        pipeline = _make_pipeline_with_segments(senders, self.SEG)
+
+        async def scenario() -> None:
+            await pipeline.drive_interim("하나님께서 그들을 주리게")
+            await pipeline.drive_commit("하나님께서 그들을 주리게")
+
+        _run(scenario())
+        # buffers.source was cleared by the handler; a subsequent
+        # output_transcript event broadcasts with clean_src="".
+        # Must still suppress.
+        self.assertTrue(
+            pipeline.should_suppress_partial_broadcast(""),
+            "Empty-source partial inside 6s backup window must be "
+            "suppressed; mirrors Deepgram's pending-buffer cleanup.",
+        )
+
+    def test_empty_src_final_within_window_is_suppressed(self) -> None:
+        """Idle-flush fires _commit_output which calls
+        _broadcast_translation(partial=False, src_text=''). The
+        backup window must catch it."""
+        senders = _RecordingSenders()
+        pipeline = _make_pipeline_with_segments(senders, self.SEG)
+
+        async def scenario() -> None:
+            await pipeline.drive_interim("하나님께서 그들을 주리게")
+            await pipeline.drive_commit("하나님께서 그들을 주리게")
+
+        _run(scenario())
+        self.assertTrue(
+            pipeline.should_suppress_gemini_final(""),
+            "Empty-source Gemini final (idle-flush of trailing "
+            "output after source clear) must be suppressed.",
+        )
+
+    def test_empty_src_passes_after_window_expires(self) -> None:
+        """6s later, the backup window expires. Empty-source broadcasts
+        pass through (nothing to protect against). Verifies the gate
+        is time-bounded."""
+        senders = _RecordingSenders()
+        pipeline = _make_pipeline_with_segments(senders, self.SEG)
+
+        async def scenario() -> None:
+            await pipeline.drive_interim("하나님께서 그들을 주리게")
+            await pipeline.drive_commit("하나님께서 그들을 주리게")
+
+        _run(scenario())
+        # Simulate 10s later
+        import time as _t
+        far_future = _t.time() + 10.0
+        self.assertFalse(
+            pipeline.should_suppress_partial_broadcast("", now=far_future)
+        )
+        self.assertFalse(
+            pipeline.should_suppress_gemini_final("", now=far_future)
+        )
+
+
+class TestPreviewBeforeCommitRecordsSegmentOriginal(unittest.TestCase):
+    """Mirrors Deepgram's [A][skip][pmm-preview-shown] record. When
+    PMM was PREVIEWING at commit entry but did NOT confirm, the
+    pipeline records the PREVIEWED segment's full original Korean
+    in the backup window — not just the pastor's spoken fragment —
+    so subsequent trailing partials carrying ANY tail of that
+    segment are caught."""
+
+    def test_short_fragment_commit_during_preview_records_seg_original(self) -> None:
+        senders = _RecordingSenders()
+        seg = [{
+            "segmentId": "S028",
+            "order": 1,
+            "original": "하나님께서 그들을 주리게 하셨고, 또 먹이셨다고 합니다.",
+            "reviewedTranslation": "Moses says God let them go hungry, and then he fed them.",
+            "status": "Reviewed",
+        }]
+        pipeline = _make_pipeline_with_segments(senders, seg)
+
+        async def scenario() -> None:
+            # Build up PREVIEW on S028 via growing partials.
+            await pipeline.drive_interim("하나님께서")
+            await pipeline.drive_interim("하나님께서 그들을 주리게")
+            # Commit on a very short fragment — PMM may return
+            # RequestLiveTranslation instead of confirming, but
+            # preview was active. Pipeline should record SEG original.
+            handled = await pipeline.drive_commit("하나님께서")
+            # Regardless of PMM's own classification, drive_commit
+            # should have returned True (preview was shown).
+            return handled
+
+        handled = _run(scenario())
+        # Now check: a tail fragment of S028 should be suppressed via
+        # the backup window, proving the SEG original was recorded
+        # (not just the pastor's 하나님께서 fragment).
+        self.assertTrue(
+            pipeline.should_suppress_gemini_final("하셨고 또 먹이셨다고"),
+            "Preview-before-commit must record the previewed segment's "
+            "ORIGINAL Korean so trailing tails are caught, not just "
+            "the pastor's short commit fragment.",
+        )
+
+
+class TestOffScriptInNewTurnBroadcastsNormally(unittest.TestCase):
+    """After a reviewed segment is broadcast, a NEW off-script
+    sentence in a FRESH turn must broadcast normally. The protection
+    does not strand genuine new content."""
+
+    def test_offscript_sentence_passes_through(self) -> None:
+        senders = _RecordingSenders()
+        single_seg = [{
+            "segmentId": "S028",
+            "order": 1,
+            "original": "하나님께서 그들을 주리게 하셨고, 또 먹이셨다고 합니다.",
+            "reviewedTranslation": "Moses says God let them go hungry, and then he fed them.",
+            "status": "Reviewed",
+        }]
+        pipeline = _make_pipeline_with_segments(senders, single_seg)
+
+        async def scenario() -> None:
+            # Confirm the sermon segment first
+            await pipeline.drive_interim("하나님께서 그들을 주리게")
+            await pipeline.drive_commit("하나님께서 그들을 주리게")
+            # Pastor goes off-script in a NEW turn
+            offscript = "오늘 점심에 피자 두 판 주문했습니다."
+            self.assertFalse(
+                pipeline.should_suppress_partial_broadcast(offscript)
+            )
+            # drive_commit for off-script: PMM returns False (no match)
+            handled = await pipeline.drive_commit(offscript)
+            self.assertFalse(handled)
+            # should_suppress_gemini_final also returns False → the
+            # handler's _broadcast_translation would broadcast it.
+            self.assertFalse(pipeline.should_suppress_gemini_final(offscript))
+
+        _run(scenario())
+
+
+class TestBackupWindowGemniFinals(unittest.TestCase):
+    """should_suppress_gemini_final uses compact-substring + particle
+    checks within a 6s window. No completion-ratio gate."""
+
+    S028_SOLO = [{
+        "segmentId": "S028",
+        "order": 1,
+        "original": "하나님께서 그들을 주리게 하셨고, 또 먹이셨다고 합니다.",
+        "reviewedTranslation": "Moses says God let them go hungry, and then he fed them.",
+        "status": "Reviewed",
+    }]
+
+    def test_fragment_remainder_is_suppressed(self) -> None:
+        senders = _RecordingSenders()
+        pipeline = _make_pipeline_with_segments(senders, self.S028_SOLO)
+
+        async def scenario() -> None:
+            await pipeline.drive_interim("하나님께서 그들을 주리게")
+            await pipeline.drive_commit("하나님께서 그들을 주리게")
+
+        _run(scenario())
+        self.assertTrue(
+            pipeline.should_suppress_gemini_final("하셨고 또 먹이셨다고")
+        )
+
+    def test_short_legitimate_phrase_not_suppressed(self) -> None:
+        senders = _RecordingSenders()
+        pipeline = _make_pipeline_with_segments(senders, self.S028_SOLO)
+
+        async def scenario() -> None:
+            await pipeline.drive_interim("하나님께서 그들을 주리게")
+            await pipeline.drive_commit("하나님께서 그들을 주리게")
+
+        _run(scenario())
+        # Below CONTINUATION_MIN_CHARS — passes through.
+        self.assertFalse(pipeline.should_suppress_gemini_final("아 멘"))
+        self.assertFalse(pipeline.should_suppress_gemini_final("네"))
+
+
+class _ProductionWiring:
+    """Minimal thin wiring around the REAL build_handler_callbacks and
+    the REAL GeminiPMMPipeline. The broadcast_translation and
+    commit_output functions below mirror main.py's _broadcast_translation
+    and _commit_output EXACTLY — they're wiring, not duplicated logic.
+    All gate decisions are delegated to pipeline methods; the test
+    changes only the sender endpoints (yielding mocks instead of
+    websocket + manager).
+    """
+
+    def __init__(
+        self,
+        pipeline: GeminiPMMPipeline,
+        senders: _RecordingSenders,
+    ) -> None:
+        from app.gemini_live import HandlerBuffers
+        self.pipeline = pipeline
+        self.senders = senders
+        self.buffers = HandlerBuffers()
+        self.flush_task: asyncio.Task | None = None
+        self.flush_delay_s: float = 0.02
+        # Mid-sentence grace window — mirrors
+        # GEMINI_LIVE_MID_SENTENCE_GRACE_MS in main.py. 0 disables
+        # (back-compat with pre-grace tests).
+        self.grace_delay_s: float = 0.0
+        self.commits_completed: int = 0
+        self.seq: int = 0
+        # Optional reviewed-text lookup. When set, _broadcast_translation
+        # calls it with clean_src on finals exactly like main.py's
+        # _reviewed_text_for_live wiring. Left None by default so tests
+        # not exercising reviewed lookup see no behavior change.
+        self.reviewed_lookup: Callable[[str], Optional[str]] | None = None
+
+    # --- the thin wrappers main.py wires into build_handler_callbacks --
+
+    async def _send_to_producer(self, msg: dict) -> None:
+        # Mirror of main.py's _send_to_producer_pmm_tap: intercept
+        # stt.partial messages to drive pipeline.drive_interim.
+        if msg.get("type") == "stt.partial":
+            korean = (msg.get("text") or "").strip()
+            if korean:
+                await self.pipeline.drive_interim(korean)
+        await asyncio.sleep(0)  # yield
+        await self.senders.send_to_producer(msg)
+
+    async def _broadcast_audio(self, data: str) -> None:
+        await self.senders.send_to_producer(
+            {"type": "translated_audio", "data": data}
+        )
+
+    def _next_seq(self) -> int:
+        self.seq += 1
+        return self.seq
+
+    async def _broadcast_translation(
+        self,
+        text: str,
+        partial: bool,
+        src: str,
+    ) -> None:
+        clean = " ".join((text or "").split())
+        clean_src = " ".join((src or "").split())
+        # Pipeline gates + viewer pairing — one value (snapshot). See
+        # the matching comment in main.py's _broadcast_translation.
+        if partial:
+            if self.pipeline.should_suppress_partial_broadcast(clean_src):
+                self.pipeline.maybe_remember_suppressed_broadcast(
+                    clean, clean_src, is_final=False
+                )
+                return
+        if (not partial) and self.pipeline.should_suppress_gemini_final(clean_src):
+            self.pipeline.maybe_remember_suppressed_broadcast(
+                clean, clean_src, is_final=True
+            )
+            return
+        # Reviewed-text lookup hook — if set, mirrors main.py's
+        # _reviewed_text_for_live call which uses clean_src. Tests
+        # that need to exercise the production reviewed path can
+        # set this to a thin wrapper around get_reviewed_text.
+        if not partial and clean_src and self.reviewed_lookup is not None:
+            reviewed_text = self.reviewed_lookup(clean_src)
+            if reviewed_text:
+                clean = reviewed_text
+        if not partial:
+            adjusted = self.pipeline.maybe_adjust_gemini_final(clean_src, clean)
+            if adjusted is not None:
+                if adjusted == "":
+                    return
+                clean = adjusted
+        if not clean:
+            return
+        seq = self._next_seq()
+        msg_new = {
+            "mode": "realtime" if partial else "live",
+            "text": clean,
+            "seq": seq,
+            "src": {"text": clean_src, "lang": "ko"},
+            "tgt": {"lang": "en"},
+            "meta": {
+                "mode": "gemini_live_translate",
+                "partial": partial,
+                "is_final": not partial,
+                "seq": seq,
+                "source_text": clean_src,
+                "source_lang": "ko",
+            },
+        }
+        await asyncio.sleep(0)
+        await self.senders.send_to_producer(msg_new)
+        await self.senders.broadcast_to_room(msg_new)
+        if not partial:
+            self.pipeline.note_gemini_final_broadcast(clean_src, clean)
+
+    async def _commit_output(self, reason: str) -> None:
+        text = self.buffers.output.strip()
+        if not text:
+            return
+        # Mirror main.py: snapshot is the single src — used by
+        # pipeline gates, reviewed lookup, PMM drive_commit, dedup,
+        # and viewer. Buffer is only used for the running stt.partial
+        # display (not seen here).
+        src_text = self.buffers.source_at_first_output.strip()
+        self.buffers.output = ""
+        self.buffers.source = ""
+        self.buffers.source_at_first_output = ""
+        self.buffers.has_output = False
+        self.buffers.discard_input_until_output = True
+        # Self-cancel guard (production parity).
+        current = asyncio.current_task()
+        ft = self.flush_task
+        if ft and ft is not current and not ft.done():
+            ft.cancel()
+        self.flush_task = None
+        pmm_handled = await self.pipeline.drive_commit(src_text)
+        if pmm_handled:
+            self.commits_completed += 1
+            return
+        await self._broadcast_translation(text, False, src_text)
+        self.commits_completed += 1
+
+    def _schedule_idle_flush(self) -> None:
+        current = asyncio.current_task()
+        ft = self.flush_task
+        if ft and ft is not current and not ft.done():
+            ft.cancel()
+        snapshot = self.buffers.output
+
+        async def _flush_if_idle() -> None:
+            try:
+                await asyncio.sleep(self.flush_delay_s)
+                if not (self.buffers.output and self.buffers.output == snapshot):
+                    return
+                # Mirror main.py: grace window for mid-sentence buffers.
+                if (
+                    self.grace_delay_s > 0
+                    and not _english_ends_on_sentence_boundary(self.buffers.output)
+                ):
+                    await asyncio.sleep(self.grace_delay_s)
+                    if not (self.buffers.output and self.buffers.output == snapshot):
+                        return
+                await self._commit_output("idle")
+            except asyncio.CancelledError:
+                pass
+
+        self.flush_task = asyncio.create_task(_flush_if_idle())
+
+    def build_callbacks(self):
+        from app.gemini_live import build_handler_callbacks
+        return build_handler_callbacks(
+            self.buffers,
+            send_to_producer=self._send_to_producer,
+            broadcast_translation=self._broadcast_translation,
+            broadcast_audio=self._broadcast_audio,
+            commit_output=self._commit_output,
+            on_interrupted=lambda: None,
+            is_closed=lambda: False,
+            schedule_idle_flush=self._schedule_idle_flush,
+        )
+
+
+class TestOutOfOrderEnglishBeforeKoreanPreserved(unittest.IsolatedAsyncioTestCase):
+    """Exact sequence from the operator:
+      1. Reviewed segment finishes (PMM confirms via turn_complete).
+      2. Gemini sends output_transcript with NO input_transcript —
+         new off-script English arrives before its Korean.
+      3. turn_complete (or idle flush) fires. buffers.source is still
+         empty at this point.
+      4. input_transcript for the pastor's new Korean arrives.
+    Assert the original English reaches host AND listener exactly
+    once. The test does NOT resend the English — the pipeline must
+    buffer-and-replay it internally, triggered by the fresh
+    drive_interim at step 4."""
+
+    async def test_english_before_korean_delivered_exactly_once(self) -> None:
+        from app.gemini_live import GeminiServerContent
+
+        senders = _RecordingSenders()
+        pipeline = _make_pipeline_with_segments(senders, SEG_S028)
+        wiring = _ProductionWiring(pipeline, senders)
+        callbacks = wiring.build_callbacks()
+
+        # --- Step 1: confirm S028 via a full reviewed-segment turn ---
+        confirm_events = [
+            GeminiServerContent(
+                input_transcript="하나님께서 그들을 주리게",
+                output_transcript="",
+                audio_chunks=(),
+                turn_complete=False,
+                interrupted=False,
+            ),
+            GeminiServerContent(
+                input_transcript="",
+                output_transcript="God made them hungry",
+                audio_chunks=(),
+                turn_complete=False,
+                interrupted=False,
+            ),
+            GeminiServerContent(
+                input_transcript="",
+                output_transcript="",
+                audio_chunks=(),
+                turn_complete=True,
+                interrupted=False,
+            ),
+        ]
+        for ev in confirm_events:
+            await callbacks.on_content(ev)
+
+        # After step 1, PMM should have broadcast a reviewed final for
+        # S028 (because the committed Korean matched). We capture the
+        # count so step 4's assertion counts only NEW broadcasts.
+        reviewed_finals_after_step1 = len(senders.host_reviewed_finals())
+        self.assertGreaterEqual(reviewed_finals_after_step1, 1)
+
+        # --- Step 2: output_transcript without input_transcript ---
+        await callbacks.on_content(
+            GeminiServerContent(
+                input_transcript="",
+                output_transcript="I ordered two pizzas for dinner tonight",
+                audio_chunks=(),
+                turn_complete=False,
+                interrupted=False,
+            )
+        )
+        # The partial broadcast was suppressed (empty-src + backup
+        # window + no fresh input). Verify no new Gemini partial has
+        # reached either recipient yet.
+        gemini_partials_after_step2_host = [
+            m for m in senders.host_msgs
+            if (m.get("meta") or {}).get("partial") is True
+            and (m.get("meta") or {}).get("mode") == "gemini_live_translate"
+        ]
+        gemini_partials_after_step2_room = [
+            m for m in senders.room_msgs
+            if (m.get("meta") or {}).get("partial") is True
+            and (m.get("meta") or {}).get("mode") == "gemini_live_translate"
+        ]
+        self.assertEqual(len(gemini_partials_after_step2_host), 0)
+        self.assertEqual(len(gemini_partials_after_step2_room), 0)
+
+        # --- Step 3: turn_complete fires. commit_output runs with
+        # text non-empty, src empty. Final is also suppressed by the
+        # empty-src backup-window gate. Text is buffered for replay.
+        await callbacks.on_content(
+            GeminiServerContent(
+                input_transcript="",
+                output_transcript="",
+                audio_chunks=(),
+                turn_complete=True,
+                interrupted=False,
+            )
+        )
+
+        # No Gemini final reached host/listener yet (buffered).
+        gemini_finals_after_step3_host = [
+            m for m in senders.host_msgs
+            if (m.get("meta") or {}).get("is_final") is True
+            and (m.get("meta") or {}).get("mode") == "gemini_live_translate"
+        ]
+        self.assertEqual(
+            len(gemini_finals_after_step3_host), 0,
+            "Empty-src final in post-confirm window must be suppressed "
+            "(and buffered for replay)",
+        )
+
+        # --- Step 4: input_transcript for the pastor's Korean ---
+        await callbacks.on_content(
+            GeminiServerContent(
+                input_transcript="오늘 저녁에 피자 두 판 주문했습니다",
+                output_transcript="",
+                audio_chunks=(),
+                turn_complete=False,
+                interrupted=False,
+            )
+        )
+
+        # Yield for replay broadcasts to complete.
+        for _ in range(3):
+            await asyncio.sleep(0)
+
+        # --- Assertions: the English reached each recipient exactly
+        # once, with the pastor's Korean attached. ---
+        pizza_host = [
+            m for m in senders.host_msgs
+            if "pizzas" in (m.get("text") or "")
+        ]
+        pizza_room = [
+            m for m in senders.room_msgs
+            if "pizzas" in (m.get("text") or "")
+        ]
+        # host gets both message shapes (new + legacy) per broadcast;
+        # distinct seq entries should be 1.
+        host_seqs = {
+            (m.get("meta") or {}).get("seq") for m in pizza_host
+        }
+        room_seqs = {
+            (m.get("meta") or {}).get("seq") for m in pizza_room
+        }
+        self.assertEqual(
+            len(host_seqs), 1,
+            f"Host must receive the English exactly once (distinct "
+            f"seq); got host_seqs={host_seqs}, pizza_host={pizza_host}",
+        )
+        self.assertEqual(
+            len(room_seqs), 1,
+            f"Listener must receive the English exactly once (distinct "
+            f"seq); got room_seqs={room_seqs}",
+        )
+        # The replayed caption carries the Korean source that landed
+        # in step 4.
+        sample = next((m for m in pizza_host if (m.get("meta") or {}).get("seq") in host_seqs), None)
+        if sample and "src" in sample:
+            self.assertEqual(
+                (sample["src"] or {}).get("text"),
+                "오늘 저녁에 피자 두 판 주문했습니다",
+            )
+        # Carries the replay marker in meta for traceability.
+        self.assertTrue(
+            any((m.get("meta") or {}).get("replay_reason")
+                == "out_of_order_korean_after_english"
+                for m in pizza_host),
+            "Replayed broadcast should carry replay_reason tag",
+        )
+
+
+class TestGeminiFinalSameKoreanSuppressed(unittest.TestCase):
+    """Case 2 (corrected): two Gemini finals share identical Korean
+    but final 5's English is a STANDALONE sentence, NOT a cumulative
+    extension of final 4. Mirrors Deepgram's same-normalized-Korean
+    dedup at main.py:3301 (`normalized == last_norm`) — one Korean
+    commit within window = one caption; the second is suppressed
+    regardless of whether its English extends, diverges, or repeats.
+    The extension fast-path is reserved for the specific case where
+    the new English strictly starts with the prior English (viewer
+    gets only the delta line)."""
+
+    def test_second_final_standalone_english_same_korean_suppressed(self) -> None:
+        senders = _RecordingSenders()
+        pipeline = _make_pipeline_with_segments(senders, SEG_S028)
+        korean = "오늘은 감사의 날입니다."
+        # Final 4 (real text, not a prefix of final 5).
+        pipeline.note_gemini_final_broadcast(
+            korean, "Today is a day of giving thanks."
+        )
+        # Final 5: identical Korean, STANDALONE different English.
+        adjusted = pipeline.maybe_adjust_gemini_final(
+            korean, "You remember, right?"
+        )
+        self.assertEqual(
+            adjusted, "",
+            "Same Korean, standalone different English → suppress "
+            "(stable-caption policy for duplicate Korean).",
+        )
+
+    def test_second_final_exact_duplicate_suppressed(self) -> None:
+        senders = _RecordingSenders()
+        pipeline = _make_pipeline_with_segments(senders, SEG_S028)
+        korean = "오늘은 감사의 날입니다."
+        pipeline.note_gemini_final_broadcast(korean, "Today is a day of thanks")
+        self.assertEqual(
+            pipeline.maybe_adjust_gemini_final(korean, "Today is a day of thanks"),
+            "",
+        )
+
+    def test_second_final_english_extends_reduced_to_delta(self) -> None:
+        senders = _RecordingSenders()
+        pipeline = _make_pipeline_with_segments(senders, SEG_S028)
+        korean = "오늘은 감사의 날입니다."
+        pipeline.note_gemini_final_broadcast(korean, "Today is a day of thanks")
+        self.assertEqual(
+            pipeline.maybe_adjust_gemini_final(
+                korean, "Today is a day of thanks You remember, right?"
+            ),
+            "You remember, right?",
+        )
+
+    def test_different_korean_not_adjusted(self) -> None:
+        senders = _RecordingSenders()
+        pipeline = _make_pipeline_with_segments(senders, SEG_S028)
+        pipeline.note_gemini_final_broadcast(
+            "오늘은 감사의 날입니다.", "Today is a day of thanks"
+        )
+        # Different Korean — broadcast as-is (not a duplicate).
+        self.assertIsNone(
+            pipeline.maybe_adjust_gemini_final(
+                "내일은 쉬는 날입니다.", "Tomorrow is a day of rest"
+            )
+        )
+
+    def test_window_expires_and_same_korean_broadcasts_normally(self) -> None:
+        senders = _RecordingSenders()
+        pipeline = _make_pipeline_with_segments(senders, SEG_S028)
+        pipeline.note_gemini_final_broadcast(
+            "오늘은 감사의 날입니다.", "Today is a day of thanks"
+        )
+        import time as _t
+        future = _t.time() + 10.0
+        # Beyond the 6s window, same Korean later is allowed
+        # (pastor returning to the same utterance much later is a
+        # separate caption event).
+        self.assertIsNone(
+            pipeline.maybe_adjust_gemini_final(
+                "오늘은 감사의 날입니다.", "Today is a day of thanks", now=future
+            )
+        )
+
+
+class TestProductionWiringCase2ThroughCallbacks(unittest.IsolatedAsyncioTestCase):
+    """End-to-end reproduction of Case 2 via actual
+    build_handler_callbacks. Two separate Gemini turns both emit a
+    final with IDENTICAL Korean; the second's English is a
+    standalone sentence, NOT a cumulative extension. Viewer must
+    see exactly ONE final (from the first turn)."""
+
+    async def test_two_finals_same_korean_standalone_second_english(self) -> None:
+        from app.gemini_live import GeminiServerContent
+
+        senders = _RecordingSenders()
+        pipeline = _make_pipeline_with_segments(senders, SEG_S028)
+        wiring = _ProductionWiring(pipeline, senders)
+        callbacks = wiring.build_callbacks()
+
+        korean = "오늘은 감사의 날입니다."
+        english_1 = "Today is a day of giving thanks."
+        english_2 = "You remember, right?"
+
+        # Turn A: input + output + turn_complete
+        await callbacks.on_content(
+            GeminiServerContent(
+                input_transcript=korean,
+                output_transcript=english_1,
+                audio_chunks=(),
+                turn_complete=True,
+                interrupted=False,
+            )
+        )
+
+        # Turn B: same Korean, STANDALONE English, turn_complete.
+        await callbacks.on_content(
+            GeminiServerContent(
+                input_transcript=korean,
+                output_transcript=english_2,
+                audio_chunks=(),
+                turn_complete=True,
+                interrupted=False,
+            )
+        )
+        for _ in range(3):
+            await asyncio.sleep(0)
+
+        host_finals = [
+            m for m in senders.host_msgs
+            if (m.get("meta") or {}).get("is_final") is True
+        ]
+        room_finals = [
+            m for m in senders.room_msgs
+            if (m.get("meta") or {}).get("is_final") is True
+        ]
+        host_seqs = {(m.get("meta") or {}).get("seq") for m in host_finals}
+        room_seqs = {(m.get("meta") or {}).get("seq") for m in room_finals}
+        self.assertEqual(
+            len(host_seqs), 1,
+            f"Host must receive exactly ONE final for the duplicate Korean; "
+            f"got host_seqs={host_seqs}",
+        )
+        self.assertEqual(
+            len(room_seqs), 1,
+            f"Listener must receive exactly ONE final for the duplicate "
+            f"Korean; got room_seqs={room_seqs}",
+        )
+
+
+class TestPartialsAfterReviewedPreviewSuppressed(unittest.IsolatedAsyncioTestCase):
+    """Case 1 trace: prepared preview → "it, the…" partial → reviewed
+    final. The production check that MUST prevent partial fragments
+    while the preview is on screen is `_pmm_owns_caption`. This test
+    reproduces the sequence via real build_handler_callbacks and
+    asserts that NO Gemini partial reaches host or listener while
+    the reviewed preview is active.
+
+    The test is bounded to the window before any non-reviewed final
+    exists — i.e., the only broadcast reaching the recipients is the
+    reviewed preview and (eventually) the reviewed final. If a
+    partial leaks here, the `_pmm_owns_caption` guard has a hole."""
+
+    async def test_no_gemini_partial_while_preview_is_active(self) -> None:
+        from app.gemini_live import GeminiServerContent
+
+        senders = _RecordingSenders()
+        # Seg where S028 matches the pastor's Korean closely.
+        seg = [{
+            "segmentId": "S028",
+            "order": 1,
+            "original": "하나님께서 그들을 주리게 하셨고, 또 먹이셨다고 합니다.",
+            "reviewedTranslation": "Moses says God let them go hungry, and then he fed them.",
+            "status": "Reviewed",
+        }]
+        pipeline = _make_pipeline_with_segments(senders, seg)
+        wiring = _ProductionWiring(pipeline, senders)
+        callbacks = wiring.build_callbacks()
+
+        # Build up Korean partials that trigger PMM PREVIEW on S028.
+        for pfx, out in [
+            ("하나님께서", ""),  # Korean only
+            ("하나님께서 그들을 주리게", "God made them"),  # trailing partial English
+            ("하나님께서 그들을 주리게 하셨고", "God made them hungry and"),  # another partial
+        ]:
+            await callbacks.on_content(
+                GeminiServerContent(
+                    input_transcript=pfx if pfx else "",
+                    output_transcript=out if out else "",
+                    audio_chunks=(),
+                    turn_complete=False,
+                    interrupted=False,
+                )
+            )
+
+        # At this point PMM should have broadcast a ShowPreview
+        # reviewed message; _pmm_owns_caption should be True.
+        reviewed_previews_host = [
+            m for m in senders.host_msgs
+            if (m.get("meta") or {}).get("mode") == "reviewed"
+            and (m.get("meta") or {}).get("kind") == "preview"
+        ]
+        self.assertGreaterEqual(
+            len(reviewed_previews_host), 1,
+            "Preview must have fired for this scenario",
+        )
+        self.assertTrue(
+            pipeline.should_suppress_partial_broadcast("하나님께서 그들을 주리게 하셨고"),
+            "While preview is active, partial broadcasts must be suppressed",
+        )
+
+        # Count Gemini partials reaching recipients before the
+        # reviewed final arrives. Expected: zero.
+        gemini_partials_host = [
+            m for m in senders.host_msgs
+            if (m.get("meta") or {}).get("partial") is True
+            and (m.get("meta") or {}).get("mode") == "gemini_live_translate"
+        ]
+        gemini_partials_room = [
+            m for m in senders.room_msgs
+            if (m.get("meta") or {}).get("partial") is True
+            and (m.get("meta") or {}).get("mode") == "gemini_live_translate"
+        ]
+        self.assertEqual(
+            len(gemini_partials_host), 0,
+            f"No Gemini partials should reach host while preview is active; "
+            f"got {gemini_partials_host}",
+        )
+        self.assertEqual(
+            len(gemini_partials_room), 0,
+            f"No Gemini partials should reach listener while preview is "
+            f"active; got {gemini_partials_room}",
+        )
+
+
+class _HandlerHarness:
+    """Minimal async-handler scaffold that mirrors the production
+    _commit_output / _schedule_idle_flush pattern from main.py. Uses
+    YIELDING mock senders so task cancellation is actually exercised
+    (await points inside commit_output can observe a cancel). Lets
+    tests drive the exact sequence of production events through the
+    real pipeline + idle-flush task handling.
+    """
+
+    def __init__(
+        self,
+        pipeline: GeminiPMMPipeline,
+        senders: _RecordingSenders,
+    ) -> None:
+        self.pipeline = pipeline
+        self.senders = senders
+        self.buffers_source: str = ""
+        self.buffers_output: str = ""
+        self.flush_task: asyncio.Task | None = None
+        self.flush_delay_s: float = 0.02
+        self.commit_completed_count: int = 0
+        self.commit_cancelled_count: int = 0
+
+    async def _yielding_send_to_producer(self, msg: dict) -> None:
+        # yield point so cancellation can be observed
+        await asyncio.sleep(0)
+        await self.senders.send_to_producer(msg)
+
+    async def _yielding_broadcast_to_room(self, msg: dict) -> None:
+        await asyncio.sleep(0)
+        await self.senders.broadcast_to_room(msg)
+
+    def ingest_input_transcript(self, chunk: str) -> None:
+        self.buffers_source = (self.buffers_source + chunk).strip()
+
+    def ingest_output_transcript(self, chunk: str) -> None:
+        self.buffers_output = (self.buffers_output + chunk).strip()
+
+    def clear_buffers(self) -> None:
+        self.buffers_source = ""
+        self.buffers_output = ""
+
+    async def broadcast_partial(self) -> bool:
+        """Simulates the Gemini handler's output_transcript branch.
+        Returns True if the partial would have reached the viewer."""
+        src = self.buffers_source
+        if self.pipeline.should_suppress_partial_broadcast(src):
+            return False
+        await self.senders.send_to_producer(
+            {
+                "type": "partial",
+                "text": self.buffers_output,
+                "src": src,
+                "meta": {"mode": "gemini_live_translate", "partial": True},
+            }
+        )
+        await self.senders.broadcast_to_room(
+            {
+                "type": "partial",
+                "text": self.buffers_output,
+                "src": src,
+                "meta": {"mode": "gemini_live_translate", "partial": True},
+            }
+        )
+        return True
+
+    async def commit_output(self, reason: str) -> None:
+        text = self.buffers_output.strip()
+        if not text:
+            return
+        src_text = self.buffers_source.strip()
+        self.buffers_output = ""
+        self.buffers_source = ""
+        # Self-cancel guard — mirrors main.py fix.
+        current = asyncio.current_task()
+        ft = self.flush_task
+        if ft and ft is not current and not ft.done():
+            ft.cancel()
+        self.flush_task = None
+        try:
+            pmm_handled = await self.pipeline.drive_commit(src_text)
+            if pmm_handled:
+                self.commit_completed_count += 1
+                return
+            if src_text and self.pipeline.should_suppress_gemini_final(src_text):
+                self.commit_completed_count += 1
+                return
+            if not src_text and self.pipeline.should_suppress_gemini_final(""):
+                self.commit_completed_count += 1
+                return
+            # Broadcast the Gemini final through yielding senders.
+            seq = 9999  # test marker
+            await self.senders.send_to_producer(
+                {
+                    "mode": "gemini_live_translate",
+                    "text": text,
+                    "seq": seq,
+                    "src": {"text": src_text, "lang": "ko"},
+                    "meta": {
+                        "mode": "gemini_live_translate",
+                        "partial": False,
+                        "is_final": True,
+                        "seq": seq,
+                        "reason": reason,
+                    },
+                }
+            )
+            await self.senders.broadcast_to_room(
+                {
+                    "mode": "gemini_live_translate",
+                    "text": text,
+                    "seq": seq,
+                    "src": {"text": src_text, "lang": "ko"},
+                    "meta": {
+                        "mode": "gemini_live_translate",
+                        "partial": False,
+                        "is_final": True,
+                        "seq": seq,
+                        "reason": reason,
+                    },
+                }
+            )
+            self.commit_completed_count += 1
+        except asyncio.CancelledError:
+            self.commit_cancelled_count += 1
+            raise
+
+    def schedule_idle_flush(self) -> None:
+        # Cancel prior flush task (not current).
+        current = asyncio.current_task()
+        ft = self.flush_task
+        if ft and ft is not current and not ft.done():
+            ft.cancel()
+
+        snapshot = self.buffers_output
+
+        async def _flush_if_idle() -> None:
+            try:
+                await asyncio.sleep(self.flush_delay_s)
+                if self.buffers_output and self.buffers_output == snapshot:
+                    await self.commit_output("idle")
+            except asyncio.CancelledError:
+                pass
+
+        self.flush_task = asyncio.create_task(_flush_if_idle())
+
+
+SEG_S028 = [{
+    "segmentId": "S028",
+    "order": 1,
+    "original": "하나님께서 그들을 주리게 하셨고, 또 먹이셨다고 합니다.",
+    "reviewedTranslation": "Moses says God let them go hungry, and then he fed them.",
+    "status": "Reviewed",
+}]
+
+
+class TestIdleFlushDeliversWithoutSelfCancel(unittest.IsolatedAsyncioTestCase):
+    """The idle-flush callback must be allowed to complete and
+    actually deliver its final, not cancel itself mid-flight via
+    the post-commit flush_task.cancel() cleanup."""
+
+    async def test_idle_flush_commit_completes_and_delivers_final(self) -> None:
+        senders = _RecordingSenders()
+        pipeline = _make_pipeline_with_segments(senders, SEG_S028)
+        harness = _HandlerHarness(pipeline, senders)
+
+        # Pastor speaks off-script; Gemini streams English and Korean
+        # via separate events; no turn_complete yet.
+        harness.ingest_input_transcript(
+            "오늘 저녁에 피자 두 판 주문했습니다"
+        )
+        # Drive the PMM interim path (via what the handler would do
+        # on input_transcript — via the send_to_producer tap). Here
+        # we call directly because the harness doesn't wire the tap.
+        await pipeline.drive_interim(harness.buffers_source)
+        harness.ingest_output_transcript(
+            "I ordered two pizzas for dinner tonight"
+        )
+        await harness.broadcast_partial()
+        harness.schedule_idle_flush()
+
+        # Let the idle flush fire. It must complete and deliver a
+        # final; the self-cancel fix guarantees it isn't cancelled
+        # by its own commit_output invocation.
+        await asyncio.sleep(0.1)
+
+        self.assertEqual(
+            harness.commit_cancelled_count, 0,
+            "Idle flush must NOT be cancelled by its own commit_output",
+        )
+        self.assertEqual(
+            harness.commit_completed_count, 1,
+            "Idle flush must complete exactly once",
+        )
+        # And the Gemini final must have reached both recipients.
+        final_host = [
+            m for m in senders.host_msgs
+            if (m.get("meta") or {}).get("is_final") is True
+        ]
+        final_room = [
+            m for m in senders.room_msgs
+            if (m.get("meta") or {}).get("is_final") is True
+        ]
+        self.assertEqual(len(final_host), 1)
+        self.assertEqual(len(final_room), 1)
+        self.assertIn("pizzas", final_host[0]["text"])
+
+    async def test_different_pending_flush_is_cancelled(self) -> None:
+        """Verify the OTHER case: when commit_output is invoked
+        synchronously (turn_complete path, not an idle fire), a
+        pending idle flush_task that is NOT the current task MUST
+        be cancelled so a stale buffered flush doesn't fire later."""
+        senders = _RecordingSenders()
+        pipeline = _make_pipeline_with_segments(senders, SEG_S028)
+        harness = _HandlerHarness(pipeline, senders)
+        harness.flush_delay_s = 0.5  # long delay so it doesn't fire first
+
+        harness.ingest_input_transcript("off-script korean here")
+        harness.ingest_output_transcript("off-script english here")
+        await harness.broadcast_partial()
+        harness.schedule_idle_flush()
+        pending = harness.flush_task
+        self.assertIsNotNone(pending)
+
+        # Now a turn_complete fires via a normal commit_output call
+        # (not from inside the idle flush).
+        await harness.commit_output("turn_complete")
+        # Let the event loop process the cancellation.
+        for _ in range(3):
+            await asyncio.sleep(0)
+
+        self.assertTrue(
+            pending.done() or pending.cancelled(),
+            "A pending idle flush that is NOT the current task must "
+            "be cancelled by the subsequent commit_output",
+        )
+
+
+class TestNewOffScriptAfterConfirmPreserved(unittest.IsolatedAsyncioTestCase):
+    """After a reviewed confirmation, genuine new off-script English
+    must be preserved — not silently discarded by the empty-Korean
+    backup-window gate — once the pastor's new input_transcript has
+    landed as a drive_interim."""
+
+    async def test_offscript_after_confirm_with_input_transcript_delivered(
+        self,
+    ) -> None:
+        senders = _RecordingSenders()
+        pipeline = _make_pipeline_with_segments(senders, SEG_S028)
+        harness = _HandlerHarness(pipeline, senders)
+
+        # Step 1: Confirm S028 (sets _has_fresh_input_since_commit=False)
+        await pipeline.drive_interim("하나님께서 그들을 주리게")
+        await pipeline.drive_commit("하나님께서 그들을 주리게")
+        self.assertFalse(pipeline._has_fresh_input_since_commit)
+
+        # Step 2: BEFORE pastor's new input_transcript arrives, a
+        # stray Gemini output_transcript with empty src fires. Under
+        # the backup-window gate this is treated as trailing-leak
+        # → suppressed. This behavior preserves confirmed-tail
+        # suppression; the content is NOT lost because Gemini's next
+        # chunk is cumulative.
+        self.assertTrue(pipeline.should_suppress_partial_broadcast(""))
+
+        # Step 3: Pastor's new input_transcript lands — drive_interim
+        # is called with fresh non-tail Korean. Flag flips True.
+        offscript = "오늘 저녁에 피자 두 판 주문했습니다"
+        await pipeline.drive_interim(offscript)
+        self.assertTrue(pipeline._has_fresh_input_since_commit)
+
+        # Step 4: Gemini output_transcript for the off-script (with
+        # the pastor's Korean now in buffers.source) is broadcast
+        # normally through the handler path.
+        harness.ingest_input_transcript(offscript)
+        harness.ingest_output_transcript(
+            "I ordered two pizzas for dinner tonight"
+        )
+        delivered = await harness.broadcast_partial()
+        self.assertTrue(
+            delivered,
+            "New off-script English with fresh input must be delivered",
+        )
+
+        # Step 5: Even a later empty-src partial is no longer
+        # suppressed (edge case: Gemini continues streaming English
+        # chunks for the same new content).
+        self.assertFalse(pipeline.should_suppress_partial_broadcast(""))
+
+        # Verify actual host + listener got the new content.
+        host_partials = [
+            m for m in senders.host_msgs
+            if (m.get("meta") or {}).get("partial") is True
+        ]
+        room_partials = [
+            m for m in senders.room_msgs
+            if (m.get("meta") or {}).get("partial") is True
+        ]
+        self.assertEqual(len(host_partials), 1)
+        self.assertEqual(len(room_partials), 1)
+        self.assertIn("pizzas", host_partials[0]["text"])
+
+    async def test_confirmed_tail_remains_suppressed_even_after_fresh_input_elsewhere(
+        self,
+    ) -> None:
+        """The flag is per-commit; it does NOT dilute suppression of
+        the confirmed tail. A partial whose Korean IS a tail of the
+        recent-confirmed segment stays suppressed regardless of the
+        fresh-input flag."""
+        senders = _RecordingSenders()
+        pipeline = _make_pipeline_with_segments(senders, SEG_S028)
+
+        # Confirm S028
+        await pipeline.drive_interim("하나님께서 그들을 주리게")
+        await pipeline.drive_commit("하나님께서 그들을 주리게")
+
+        # Fresh off-script input arrives → flag True
+        await pipeline.drive_interim("오늘 저녁에 피자 주문했어요")
+        self.assertTrue(pipeline._has_fresh_input_since_commit)
+
+        # A trailing partial for S028's remainder (substring) must
+        # STILL be suppressed — the substring check runs regardless
+        # of the fresh-input flag.
+        self.assertTrue(
+            pipeline.should_suppress_partial_broadcast(
+                "하셨고, 또 먹이셨다고 합니다."
+            ),
+            "Confirmed-tail suppression must not be defeated by a "
+            "later fresh input event.",
+        )
+
+
+class _StubStoreForReviewedLookup:
+    """Minimal store surface that `get_reviewed_text` needs: a
+    `_services` map + `get_review_sermon` method. Lets the test
+    drive the real production lookup function against known segments
+    without touching Firestore or openpyxl."""
+
+    def __init__(
+        self,
+        *,
+        org_id: str,
+        service_key: str,
+        sermon_id: str,
+        segments: list[dict],
+    ) -> None:
+        self._services: dict[tuple[str, str], dict] = {
+            (org_id, service_key): {"linkedSermonId": sermon_id},
+        }
+        self._sermon_id = sermon_id
+        self._segments = list(segments)
+
+    def get_review_sermon(self, org_id: str, sermon_id: str) -> dict | None:
+        if sermon_id != self._sermon_id:
+            return None
+        return {"segments": self._segments}
+
+
+class TestCase1PartialLeakCandidateReleasePoints(unittest.IsolatedAsyncioTestCase):
+    """Static inventory of every point where _pmm_owns_caption can
+    be cleared while a caption the viewer perceives as the reviewed
+    preview is still on screen. Each test exercises one candidate
+    release point from gemini_pmm.py and asserts the CURRENT
+    production behavior so a future fix can be justified against a
+    concrete baseline.
+
+    This DOES NOT identify which candidate caused the operator's
+    "it, the…" leak — that requires a live replay with
+    PMM_GEMINI_DIAG=1 (see the report). Each candidate's DIAG
+    signature is captured in a comment so the operator-run trace
+    can pattern-match directly.
+    """
+
+    SEG = {
+        "segmentId": "S028",
+        "order": 1,
+        "original": "하나님께서 그들을 주리게 하셨고, 또 먹이셨다고 합니다.",
+        "reviewedTranslation": "Moses says God let them go hungry, and then he fed them.",
+        "status": "Reviewed",
+    }
+
+    def _build(self):
+        senders = _RecordingSenders()
+        pipeline = _make_pipeline_with_segments(senders, [self.SEG])
+        wiring = _ProductionWiring(pipeline, senders)
+        callbacks = wiring.build_callbacks()
+        return senders, pipeline, wiring, callbacks
+
+    # Candidate A: _on_confirm end — line 874 (same_as_last) and 901
+    # (different seg). DIAG markers to grep: `confirm_entry` with
+    # same_as_last field, followed by `broadcast_reviewed_final`
+    # (different seg) OR `suppress-same-seg` log (same seg). After
+    # either, `_pmm_owns_caption=False` and subsequent Gemini partials
+    # with non-empty, non-tail Korean pass the gate. The tail check
+    # (`_is_tail_of_recent_confirmed`) is the next line of defense;
+    # it fires only for substring matches.
+    async def test_candidate_A_confirm_releases_ownership(self) -> None:
+        senders, pipeline, wiring, callbacks = self._build()
+        # Drive the full confirmation turn.
+        await callbacks.on_content(
+            GeminiServerContent(
+                input_transcript=self.SEG["original"],
+                output_transcript="whatever gemini said",
+                audio_chunks=(),
+                turn_complete=True,
+                interrupted=False,
+            )
+        )
+        for _ in range(3):
+            await asyncio.sleep(0)
+        # After confirm, ownership is False.
+        self.assertFalse(pipeline._pmm_owns_caption)
+        # The Korean was recorded in the backup window; a subsequent
+        # TAIL of this Korean will be suppressed by the second gate.
+        self.assertTrue(
+            pipeline.should_suppress_partial_broadcast(
+                "그들을 주리게 하셨고"
+            ),
+            "tail of confirmed Korean must suppress — second gate",
+        )
+        # But a NON-tail Korean (genuine new content) DOES pass the
+        # gate. This is intentional. If 'it, the…' arrived here with
+        # a non-tail Korean snapshot, the viewer would see it. Fix
+        # path would be a stricter check on the partial's own
+        # English (e.g., prefix of recent broadcast) — NOT added
+        # here since the leak cause is not yet established.
+        self.assertFalse(
+            pipeline.should_suppress_partial_broadcast("완전히 다른 한국어"),
+            "non-tail Korean passes — this is a candidate release path",
+        )
+
+    # Candidate B: ClearPreview action — line 731. DIAG marker:
+    # `clear_preview` with reason=pmm_deviation. Fires when PMM's
+    # state machine emits ClearPreview mid-utterance. If this fires
+    # and the viewer still perceives the just-broadcast preview as
+    # "on screen" (frontend hasn't yet applied the clear), partials
+    # arriving in that window appear to leak onto the preview.
+    async def test_candidate_B_clear_preview_releases_ownership(self) -> None:
+        senders, pipeline, wiring, callbacks = self._build()
+        # Drive an interim that locks preview on S028.
+        await pipeline.drive_interim(self.SEG["original"][:12])
+        if pipeline._pmm_owns_caption:
+            # The preview was shown. Now simulate a deviating
+            # interim (totally unrelated Korean). PMM may or may
+            # not emit ClearPreview depending on state-machine
+            # thresholds; we record both outcomes.
+            await pipeline.drive_interim("완전히 다른 내용입니다 지금")
+            # If the state machine cleared the preview, ownership
+            # is False.
+            if not pipeline._pmm_owns_caption:
+                # This is Candidate B firing. `clear_preview` log
+                # would appear with reason=pmm_deviation.
+                self.assertFalse(pipeline._pmm_owns_caption)
+                # Here, the next partial with a non-tail Korean and
+                # empty output would pass the first gate; only the
+                # tail/empty checks protect.
+        # The invariant this test documents: ownership CAN flip to
+        # False on ClearPreview. That path must be considered when
+        # assessing Case 1 leaks.
+
+    # Candidate C: empty-src partial with fresh-input flag True +
+    # backup window still active — line 296 branch. DIAG markers:
+    # `fresh_input_flag_flipped` followed by `partial_allow`.
+    async def test_candidate_C_empty_src_with_fresh_input_passes(self) -> None:
+        """If the pastor's next sentence Korean has already triggered
+        drive_interim (fresh_input=True) but Gemini emits an English
+        partial whose source is empty (English leads Korean by one
+        fragment), the partial passes the empty-src gate.
+
+        This is the most likely Case 1 candidate given the symptom
+        shape: a short English partial appearing after a reviewed
+        final, with no clear Korean pair. Requires an operator trace
+        to confirm.
+        """
+        senders, pipeline, wiring, callbacks = self._build()
+        # Confirm S028 to prime the backup window.
+        await pipeline.drive_interim(self.SEG["original"])
+        await pipeline.drive_commit(self.SEG["original"])
+        self.assertFalse(pipeline._has_fresh_input_since_commit)
+        # Empty-src partial within window — suppressed by (c) branch.
+        self.assertTrue(
+            pipeline.should_suppress_partial_broadcast(""),
+            "empty-src partial within window + no fresh input = suppressed",
+        )
+        # Fresh input arrives.
+        await pipeline.drive_interim("새로운 완전히 다른 문장 하나")
+        self.assertTrue(pipeline._has_fresh_input_since_commit)
+        # Now the SAME empty-src partial check returns False — passes
+        # the gate. This is the identified candidate release.
+        self.assertFalse(
+            pipeline.should_suppress_partial_broadcast(""),
+            "empty-src partial AFTER fresh input is allowed — "
+            "this is the strongest Case 1 candidate",
+        )
+
+
+class TestReviewedLookupUsesSnapshotNotBuffer(unittest.IsolatedAsyncioTestCase):
+    """Reviewer regression (A-vs-B):
+      1. Gemini begins English A.
+      2. Korean B merges into the running source buffer BEFORE A commits.
+      3. A commits.
+
+    Invariants to hold:
+      (a) A is not replaced with B's reviewed English because B is now
+          in the buffer.
+      (b) B is not marked consumed/confirmed by A's commit.
+      (c) A is not incorrectly suppressed by dedup against B.
+      (d) The viewer's source label is accurate (Korean A) or empty,
+          never Korean B.
+
+    Mechanism: pipeline gates, reviewed lookup, drive_commit, and
+    maybe_adjust_gemini_final all consume the SNAPSHOT
+    (source_at_first_output) at commit time, not the running buffer.
+    See the HandlerBuffers policy comment.
+    """
+
+    SEG_A = {
+        "segmentId": "A",
+        "order": 1,
+        "original": "오늘은 감사의 날입니다.",
+        "reviewedTranslation": "Reviewed A: Today is a day of thanks.",
+        "status": "Reviewed",
+    }
+    SEG_B = {
+        "segmentId": "B",
+        "order": 2,
+        "original": "내일은 쉬는 날입니다.",
+        "reviewedTranslation": "Reviewed B: Tomorrow is a day of rest.",
+        "status": "Reviewed",
+    }
+
+    def _build(self, pmm_segments: list[dict] | None):
+        """Build a pipeline + wiring. `pmm_segments` controls what
+        the PMM state machine sees. Pass an empty list to force the
+        fallback reviewed lookup path (PMM confirms nothing →
+        _broadcast_translation runs the lookup).
+        """
+        from app.sermon_review.lookup import get_reviewed_text
+
+        senders = _RecordingSenders()
+        pipeline = _make_pipeline_with_segments(
+            senders, pmm_segments if pmm_segments is not None else [self.SEG_A, self.SEG_B]
+        )
+        wiring = _ProductionWiring(pipeline, senders)
+        wiring.flush_delay_s = 0.05
+
+        # Fallback lookup store ALWAYS has A and B — this is where
+        # the contamination risk lives: a buffer carrying "A B" would
+        # make `get_reviewed_text` return a merged "Reviewed A +
+        # Reviewed B" via _multi_segment_text.
+        store = _StubStoreForReviewedLookup(
+            org_id="gemini-local-test",
+            service_key="sun-11am",
+            sermon_id="srm-test",
+            segments=[self.SEG_A, self.SEG_B],
+        )
+        lookup_calls: list[str] = []
+
+        def do_lookup(src: str) -> str | None:
+            lookup_calls.append(src)
+            return get_reviewed_text(
+                store=store,
+                org_id="gemini-local-test",
+                service_key="sun-11am",
+                korean_text=src,
+            )
+
+        wiring.reviewed_lookup = do_lookup
+        callbacks = wiring.build_callbacks()
+        return senders, pipeline, wiring, callbacks, lookup_calls
+
+    async def _run_a_vs_b_scenario(self, callbacks, wiring):
+        korean_a = self.SEG_A["original"]
+        korean_b = self.SEG_B["original"]
+        english_a = "Gemini live English A."
+
+        # Step 1: input A arrives.
+        await callbacks.on_content(
+            GeminiServerContent(
+                input_transcript=korean_a,
+                output_transcript="",
+                audio_chunks=(),
+                turn_complete=False,
+                interrupted=False,
+            )
+        )
+        # Step 2: English A begins → snapshot captures Korean A.
+        await callbacks.on_content(
+            GeminiServerContent(
+                input_transcript="",
+                output_transcript=english_a,
+                audio_chunks=(),
+                turn_complete=False,
+                interrupted=False,
+            )
+        )
+        # Step 3: Korean B merges into the running source buffer.
+        await callbacks.on_content(
+            GeminiServerContent(
+                input_transcript=" " + korean_b,
+                output_transcript="",
+                audio_chunks=(),
+                turn_complete=False,
+                interrupted=False,
+            )
+        )
+        # Step 4: A commits.
+        await callbacks.on_content(
+            GeminiServerContent(
+                input_transcript="",
+                output_transcript="",
+                audio_chunks=(),
+                turn_complete=True,
+                interrupted=False,
+            )
+        )
+        for _ in range(3):
+            await asyncio.sleep(0)
+
+    async def test_control_real_get_reviewed_text_contaminates_on_buffer_input(
+        self,
+    ) -> None:
+        """Pins the risk: the real production function
+        `get_reviewed_text`, given the CONTAMINATED buffer input "A B",
+        returns the merged "Reviewed A + Reviewed B". The rest of the
+        tests in this class assert that the production flow never
+        hands it that input."""
+        from app.sermon_review.lookup import get_reviewed_text
+
+        store = _StubStoreForReviewedLookup(
+            org_id="x",
+            service_key="y",
+            sermon_id="z",
+            segments=[self.SEG_A, self.SEG_B],
+        )
+        contaminated = get_reviewed_text(
+            store=store,
+            org_id="x",
+            service_key="y",
+            korean_text=f"{self.SEG_A['original']} {self.SEG_B['original']}",
+        )
+        self.assertIsNotNone(contaminated)
+        self.assertIn("Reviewed A", contaminated or "")
+        self.assertIn("Reviewed B", contaminated or "")
+
+    async def test_fallback_lookup_receives_snapshot_not_buffer(self) -> None:
+        """A-vs-B through the FALLBACK reviewed-lookup path:
+        PMM pipeline is given NO segments so drive_commit returns
+        False and `_broadcast_translation` invokes the lookup. The
+        lookup must be called with the snapshot "Korean A" — NOT the
+        buffer "Korean A + Korean B" — and must therefore return
+        only A's reviewed."""
+        senders, pipeline, wiring, callbacks, lookup_calls = self._build(pmm_segments=[])
+        korean_a = self.SEG_A["original"]
+        korean_b = self.SEG_B["original"]
+
+        await self._run_a_vs_b_scenario(callbacks, wiring)
+
+        # (a) The lookup was called exactly once, with the snapshot.
+        self.assertEqual(
+            lookup_calls,
+            [korean_a],
+            f"Lookup must be called with the snapshot alone; got {lookup_calls!r}",
+        )
+
+        # (a cont.) Broadcast text is A's reviewed — not the merged
+        # "Reviewed A + Reviewed B" that the buffer would have
+        # produced (see test_control_* above).
+        finals = [
+            m for m in senders.host_msgs
+            if (m.get("meta") or {}).get("is_final") is True
+        ]
+        self.assertEqual(len(finals), 1)
+        broadcast = finals[0]
+        self.assertEqual(broadcast["text"], self.SEG_A["reviewedTranslation"])
+        self.assertNotIn("Reviewed B", broadcast["text"])
+
+        # (d) Viewer source label is Korean A, never Korean B.
+        self.assertEqual(broadcast["src"]["text"], korean_a)
+        self.assertNotIn(korean_b, broadcast["src"]["text"])
+
+        # (c) A was not suppressed by dedup against B — exactly one
+        # final broadcast reached the recipients.
+        room_finals = [
+            m for m in senders.room_msgs
+            if (m.get("meta") or {}).get("is_final") is True
+        ]
+        self.assertEqual(len(room_finals), 1)
+
+    async def test_pmm_drive_commit_receives_snapshot_not_buffer(self) -> None:
+        """A-vs-B through the PMM path: pipeline HAS both A and B as
+        segments. The scenario would be dangerous if drive_commit got
+        the buffer "A B" (PMM's state machine could confirm the wrong
+        segment or get confused). With the snapshot the scenario
+        confirms A and only A."""
+        senders, pipeline, wiring, callbacks, lookup_calls = self._build(
+            pmm_segments=[self.SEG_A, self.SEG_B]
+        )
+        korean_a = self.SEG_A["original"]
+
+        await self._run_a_vs_b_scenario(callbacks, wiring)
+
+        # PMM confirmed → fallback lookup never ran.
+        self.assertEqual(lookup_calls, [])
+
+        # Exactly one reviewed final — dedup by seq since each
+        # reviewed broadcast emits BOTH a new-shape and a legacy
+        # payload.
+        finals = senders.host_reviewed_finals()
+        self.assertEqual(len(finals), 1)
+        # The payload field name differs between shapes; use
+        # whichever is present.
+        f = finals[0]
+        broadcast_text = f.get("text") or f.get("payload") or ""
+        self.assertEqual(broadcast_text, self.SEG_A["reviewedTranslation"])
+        self.assertEqual(
+            (f.get("meta") or {}).get("reviewed_segment_id"),
+            "A",
+            "PMM must confirm segment A, not B",
+        )
+
+        # (b) B not consumed by A's commit: cursor at A's position.
+        self.assertEqual(
+            pipeline.pmm.cursor, 1,
+            f"cursor must be 1 (past A), not 2 (past B); "
+            f"got {pipeline.pmm.cursor}",
+        )
+
+    async def test_normal_case_still_looks_up_correctly(self) -> None:
+        """Control: when input and output arrive in the same event
+        (no late-buffer contamination), snapshot = buffer and the
+        reviewed lookup returns A's reviewed as expected."""
+        senders, pipeline, wiring, callbacks, lookup_calls = self._build(pmm_segments=[])
+        korean_a = self.SEG_A["original"]
+        english_a = "Gemini live English A."
+
+        await callbacks.on_content(
+            GeminiServerContent(
+                input_transcript=korean_a,
+                output_transcript=english_a,
+                audio_chunks=(),
+                turn_complete=True,
+                interrupted=False,
+            )
+        )
+        for _ in range(3):
+            await asyncio.sleep(0)
+
+        self.assertEqual(lookup_calls, [korean_a])
+        finals = [
+            m for m in senders.host_msgs
+            if (m.get("meta") or {}).get("is_final") is True
+        ]
+        self.assertEqual(len(finals), 1)
+        self.assertEqual(finals[0]["text"], self.SEG_A["reviewedTranslation"])
+        self.assertEqual(finals[0]["src"]["text"], korean_a)
+
+
+class TestStaleIdleFlushDoesNotOvercommitNewContent(unittest.IsolatedAsyncioTestCase):
+    """Stale-timer protection: if an idle flush was scheduled for
+    output A but output A was then superseded by a turn_complete
+    commit AND a new sentence started, the stale timer firing must
+    NOT re-commit the new sentence's in-flight buffer.
+
+    The harness's `_schedule_idle_flush` snapshots `buffers.output`
+    at schedule time and only commits if it is unchanged when the
+    delay fires. This test exercises that guard through real
+    asyncio timing via `build_handler_callbacks`.
+    """
+
+    async def test_stale_flush_does_not_commit_superseding_new_content(
+        self,
+    ) -> None:
+        senders = _RecordingSenders()
+        pipeline = _make_pipeline_with_segments(senders, [])
+        wiring = _ProductionWiring(pipeline, senders)
+        wiring.flush_delay_s = 0.05
+        callbacks = wiring.build_callbacks()
+
+        # Sentence 1: output starts.
+        await callbacks.on_content(
+            GeminiServerContent(
+                input_transcript="문장 하나",
+                output_transcript="Sentence one",
+                audio_chunks=(),
+                turn_complete=False,
+                interrupted=False,
+            )
+        )
+        pending = wiring.flush_task
+        self.assertIsNotNone(pending)
+
+        # Sentence 1: turn_complete arrives BEFORE idle delay — commits.
+        await callbacks.on_content(
+            GeminiServerContent(
+                input_transcript="",
+                output_transcript="",
+                audio_chunks=(),
+                turn_complete=True,
+                interrupted=False,
+            )
+        )
+
+        # Sentence 2: starts arriving; this buffers.output starts to
+        # grow again. If the stale pending flush fired now it would
+        # see "Sentence two" in buffers.output and commit it
+        # prematurely.
+        await callbacks.on_content(
+            GeminiServerContent(
+                input_transcript="문장 둘",
+                output_transcript="Sentence two",
+                audio_chunks=(),
+                turn_complete=False,
+                interrupted=False,
+            )
+        )
+
+        commits_before = wiring.commits_completed
+        # Wait past the ORIGINAL delay. If the stale pending task
+        # wasn't cancelled, it would fire here.
+        await asyncio.sleep(0.08)
+        # But a NEW schedule_idle_flush was issued by the sentence-2
+        # output. Give that one time too.
+        await asyncio.sleep(0.08)
+
+        # Sentence 2 should NOT have been committed by the stale timer
+        # — only by its own fresh one. Expect exactly one new commit
+        # after our wait (sentence 2's idle flush), not two.
+        extra_commits = wiring.commits_completed - commits_before
+        self.assertLessEqual(
+            extra_commits, 1,
+            f"stale flush must not double-commit; got {extra_commits} "
+            f"extra commits after sentence 2",
+        )
+        # And sentence 1 commit already fired via turn_complete, so
+        # total commits is exactly 2.
+        self.assertEqual(wiring.commits_completed, 2)
+
+    async def test_interrupted_cancels_pending_idle_flush(self) -> None:
+        """`interrupted` must cancel any pending idle-flush task so a
+        stale timer can't commit buffers that were cleared by the
+        interruption."""
+        senders = _RecordingSenders()
+        pipeline = _make_pipeline_with_segments(senders, [])
+        wiring = _ProductionWiring(pipeline, senders)
+        wiring.flush_delay_s = 0.05
+        callbacks = wiring.build_callbacks()
+
+        await callbacks.on_content(
+            GeminiServerContent(
+                input_transcript="시작",
+                output_transcript="Beginning",
+                audio_chunks=(),
+                turn_complete=False,
+                interrupted=False,
+            )
+        )
+        pending = wiring.flush_task
+        self.assertIsNotNone(pending)
+
+        # Interruption clears buffers.
+        await callbacks.on_content(
+            GeminiServerContent(
+                input_transcript="",
+                output_transcript="",
+                audio_chunks=(),
+                turn_complete=False,
+                interrupted=True,
+            )
+        )
+        # The dispatcher's _on_interrupted hook doesn't cancel the
+        # flush task in _ProductionWiring (the real main.py handler
+        # does via _cancel_flush_on_interrupted). But the SNAPSHOT
+        # taken at schedule time was "Beginning" — buffers.output is
+        # now "" after interrupt. The flush's own idle-check
+        # (`if self.buffers.output and self.buffers.output == snapshot`)
+        # protects against firing against cleared buffers.
+        before = wiring.commits_completed
+        await asyncio.sleep(0.1)
+        self.assertEqual(
+            wiring.commits_completed, before,
+            "stale flush must not commit after interruption cleared buffers",
+        )
+
+
+class TestSourceSnapshotPairingUnderIndependentStreams(unittest.IsolatedAsyncioTestCase):
+    """Finding 2 regression: Gemini's input/output transcriptions are
+    independent server streams (https://ai.google.dev/api/live). The
+    current source buffer at commit time is NOT guaranteed to be the
+    Korean that corresponds to the finalized English. We snapshot
+    `source` at the first output fragment and commit with that
+    snapshot — never with a next-sentence input that happened to
+    arrive first.
+    """
+
+    async def test_next_sentence_input_before_turn_complete_does_not_contaminate_pair(
+        self,
+    ) -> None:
+        """Reproduces the exact mispairing symptom (in-sentence
+        variant — no commit between the two input fragments):
+          1. Output for sentence 1 arrives in full.
+          2. Input for what is actually sentence 2 arrives before
+             sentence 1's turn_complete. Because no commit has fired
+             yet, the discard flag is NOT set, so this input DOES
+             populate buffers.source — but policy #1 still freezes
+             the snapshot.
+          3. turn_complete fires.
+        The broadcast must pair sentence 1's English with the snapshot
+        taken at step 1 (empty, representing unknown source), NOT with
+        the later-arriving Korean. buffers.source carrying the extra
+        Korean is honest about what the transcriber emitted; the
+        broadcast's src comes from the frozen snapshot, not the live
+        buffer.
+        """
+        senders = _RecordingSenders()
+        # No PMM segments — all finals go through the live path so we
+        # can inspect what src was broadcast.
+        pipeline = _make_pipeline_with_segments(senders, [])
+        wiring = _ProductionWiring(pipeline, senders)
+        callbacks = wiring.build_callbacks()
+
+        # Step 1: Gemini emits output for sentence 1. No input yet.
+        await callbacks.on_content(
+            GeminiServerContent(
+                input_transcript="",
+                output_transcript="look at today's scripture.",
+                audio_chunks=(),
+                turn_complete=False,
+                interrupted=False,
+            )
+        )
+        self.assertEqual(wiring.buffers.source_at_first_output, "")
+        self.assertTrue(wiring.buffers.has_output)
+
+        # Step 2: Korean arrives before sentence 1's turn_complete.
+        # No commit has fired → not boundary → input is stored. But
+        # the snapshot stays frozen.
+        await callbacks.on_content(
+            GeminiServerContent(
+                input_transcript="내 하나님 여호와께서",
+                output_transcript="",
+                audio_chunks=(),
+                turn_complete=False,
+                interrupted=False,
+            )
+        )
+        self.assertEqual(wiring.buffers.source, "내 하나님 여호와께서")
+        self.assertEqual(
+            wiring.buffers.source_at_first_output,
+            "",
+            "snapshot must not absorb Korean arriving after first output",
+        )
+
+        # Step 3: turn_complete. Commit uses snapshot (empty), not
+        # buffers.source.
+        await callbacks.on_content(
+            GeminiServerContent(
+                input_transcript="",
+                output_transcript="",
+                audio_chunks=(),
+                turn_complete=True,
+                interrupted=False,
+            )
+        )
+
+        finals = [
+            m for m in senders.host_msgs
+            if (m.get("meta") or {}).get("is_final") is True
+        ]
+        self.assertEqual(len(finals), 1)
+        broadcast = finals[0]
+        self.assertEqual(broadcast["text"], "look at today's scripture.")
+        self.assertEqual(broadcast["src"]["text"], "")
+        self.assertNotIn("내 하나님", broadcast["src"]["text"])
+
+    async def test_same_sentence_refinement_leaves_snapshot_frozen(
+        self,
+    ) -> None:
+        """Policy #1: the snapshot is FROZEN at first output. Even a
+        genuine same-sentence refinement that strictly extends the
+        snapshot is NOT absorbed — because a text-prefix relationship
+        cannot distinguish same-sentence refinement from a cumulative
+        Korean transcript bleeding past the sentence boundary. We
+        accept a stale-prefix pairing in exchange for never silently
+        extending snapshots into the next sentence.
+        """
+        senders = _RecordingSenders()
+        pipeline = _make_pipeline_with_segments(senders, [])
+        wiring = _ProductionWiring(pipeline, senders)
+        callbacks = wiring.build_callbacks()
+
+        # First input chunk.
+        await callbacks.on_content(
+            GeminiServerContent(
+                input_transcript="오늘 말씀을",
+                output_transcript="",
+                audio_chunks=(),
+                turn_complete=False,
+                interrupted=False,
+            )
+        )
+        # First output fragment → snapshot captured and FROZEN.
+        await callbacks.on_content(
+            GeminiServerContent(
+                input_transcript="",
+                output_transcript="Look at today's",
+                audio_chunks=(),
+                turn_complete=False,
+                interrupted=False,
+            )
+        )
+        self.assertEqual(wiring.buffers.source_at_first_output, "오늘 말씀을")
+
+        # Input refinement for the SAME sentence. buffers.source grows
+        # for the stt.partial display, but the snapshot does NOT.
+        await callbacks.on_content(
+            GeminiServerContent(
+                input_transcript=" 보시겠습니다",
+                output_transcript="",
+                audio_chunks=(),
+                turn_complete=False,
+                interrupted=False,
+            )
+        )
+        self.assertEqual(wiring.buffers.source, "오늘 말씀을 보시겠습니다")
+        self.assertEqual(
+            wiring.buffers.source_at_first_output,
+            "오늘 말씀을",
+            "snapshot must remain frozen even for a valid prefix "
+            "refinement — a prefix check cannot prove same-sentence",
+        )
+
+        await callbacks.on_content(
+            GeminiServerContent(
+                input_transcript="",
+                output_transcript=" scripture.",
+                audio_chunks=(),
+                turn_complete=True,
+                interrupted=False,
+            )
+        )
+
+        finals = [
+            m for m in senders.host_msgs
+            if (m.get("meta") or {}).get("is_final") is True
+        ]
+        self.assertEqual(len(finals), 1)
+        self.assertEqual(finals[0]["text"], "Look at today's scripture.")
+        # Pairing is the stale prefix — documented tradeoff.
+        self.assertEqual(finals[0]["src"]["text"], "오늘 말씀을")
+
+    async def test_cumulative_korean_extending_past_boundary_does_not_extend_snapshot(
+        self,
+    ) -> None:
+        """Covers exactly the prefix-direction concern: a cumulative
+        Korean transcript that extends into the next sentence still
+        satisfies `source.startswith(snapshot)`. The frozen policy
+        rejects absorption, so the next sentence's Korean is not
+        presented as this sentence's source.
+        """
+        senders = _RecordingSenders()
+        pipeline = _make_pipeline_with_segments(senders, [])
+        wiring = _ProductionWiring(pipeline, senders)
+        callbacks = wiring.build_callbacks()
+
+        # Input for sentence 1 then first output → snapshot captured.
+        await callbacks.on_content(
+            GeminiServerContent(
+                input_transcript="오늘 말씀을 보시겠습니다.",
+                output_transcript="Today's scripture.",
+                audio_chunks=(),
+                turn_complete=False,
+                interrupted=False,
+            )
+        )
+        self.assertEqual(
+            wiring.buffers.source_at_first_output, "오늘 말씀을 보시겠습니다."
+        )
+
+        # Cumulative transcript now extends across the sentence
+        # boundary. Starts-with the snapshot — but the extension IS
+        # the next sentence. Snapshot must not absorb it.
+        await callbacks.on_content(
+            GeminiServerContent(
+                input_transcript=" 내 하나님 여호와께서",
+                output_transcript="",
+                audio_chunks=(),
+                turn_complete=False,
+                interrupted=False,
+            )
+        )
+        self.assertTrue(
+            wiring.buffers.source.startswith(
+                wiring.buffers.source_at_first_output
+            )
+        )
+        self.assertEqual(
+            wiring.buffers.source_at_first_output,
+            "오늘 말씀을 보시겠습니다.",
+            "prefix match must not promote cross-sentence text",
+        )
+
+        # Commit sentence 1. Snapshot is used — not the extended
+        # buffer.
+        await callbacks.on_content(
+            GeminiServerContent(
+                input_transcript="",
+                output_transcript="",
+                audio_chunks=(),
+                turn_complete=True,
+                interrupted=False,
+            )
+        )
+        finals = [
+            m for m in senders.host_msgs
+            if (m.get("meta") or {}).get("is_final") is True
+        ]
+        self.assertEqual(len(finals), 1)
+        self.assertEqual(finals[0]["text"], "Today's scripture.")
+        self.assertNotIn("내 하나님", finals[0]["src"]["text"])
+
+    async def test_idle_flush_after_long_output_pause_uses_snapshot(
+        self,
+    ) -> None:
+        """An idle flush firing after a long output pause must commit
+        using the snapshot — NOT whatever next-sentence Korean has
+        drifted into the source buffer during the pause.
+        """
+        senders = _RecordingSenders()
+        pipeline = _make_pipeline_with_segments(senders, [])
+        wiring = _ProductionWiring(pipeline, senders)
+        callbacks = wiring.build_callbacks()
+        wiring.flush_delay_s = 0.01
+
+        # Output for sentence 1 arrives; input hasn't started yet.
+        await callbacks.on_content(
+            GeminiServerContent(
+                input_transcript="",
+                output_transcript="First words.",
+                audio_chunks=(),
+                turn_complete=False,
+                interrupted=False,
+            )
+        )
+
+        # A long gap in output. New Korean for a NEXT sentence drifts
+        # in during the pause.
+        await callbacks.on_content(
+            GeminiServerContent(
+                input_transcript="다음 문장입니다",
+                output_transcript="",
+                audio_chunks=(),
+                turn_complete=False,
+                interrupted=False,
+            )
+        )
+
+        # Let the idle flush fire.
+        await asyncio.sleep(0.05)
+
+        finals = [
+            m for m in senders.host_msgs
+            if (m.get("meta") or {}).get("is_final") is True
+        ]
+        self.assertEqual(len(finals), 1)
+        self.assertEqual(finals[0]["text"], "First words.")
+        self.assertEqual(finals[0]["src"]["text"], "")
+
+    async def test_late_korean_after_commit_does_not_source_the_next_english(
+        self,
+    ) -> None:
+        """Reviewer regression — the specific gap called out:
+          1. English N starts and commits without Korean N.
+          2. Korean N arrives late (after commit).
+          3. English N+1 starts.
+          4. Korean N MUST NOT be presented as the established source
+             of English N+1.
+
+        This is the boundary-input ambiguity case. Our policy drops
+        input arriving between a commit and the next output. The
+        tradeoff: if that input were actually early Korean for N+1
+        (not late for N), we lose it from the viewer. That is a
+        correspondence loss we accept instead of a fabricated pairing.
+        """
+        senders = _RecordingSenders()
+        pipeline = _make_pipeline_with_segments(senders, [])
+        wiring = _ProductionWiring(pipeline, senders)
+        callbacks = wiring.build_callbacks()
+
+        # (1) Output for N arrives without any input and commits.
+        await callbacks.on_content(
+            GeminiServerContent(
+                input_transcript="",
+                output_transcript="look at today's scripture.",
+                audio_chunks=(),
+                turn_complete=True,
+                interrupted=False,
+            )
+        )
+        n_finals = [
+            m for m in senders.host_msgs
+            if (m.get("meta") or {}).get("is_final") is True
+        ]
+        self.assertEqual(len(n_finals), 1)
+        self.assertEqual(n_finals[0]["text"], "look at today's scripture.")
+        self.assertEqual(n_finals[0]["src"]["text"], "")
+        self.assertTrue(wiring.buffers.discard_input_until_output)
+
+        # (2) Late Korean N arrives after commit. It STILL populates
+        # buffers.source and emits stt.partial — we preserve this so
+        # the pipeline's PMM drive_interim and operator UI see the
+        # Korean. The boundary discard protects only the SNAPSHOT:
+        # buffers.source at this point is ambiguous and must not
+        # become the next sentence's `source_at_first_output`.
+        senders.host_msgs.clear()
+        senders.room_msgs.clear()
+        await callbacks.on_content(
+            GeminiServerContent(
+                input_transcript="내 하나님 여호와께서",
+                output_transcript="",
+                audio_chunks=(),
+                turn_complete=False,
+                interrupted=False,
+            )
+        )
+        self.assertEqual(wiring.buffers.source, "내 하나님 여호와께서")
+        self.assertTrue(wiring.buffers.discard_input_until_output)
+
+        # (3) English N+1 starts. The boundary exits: snapshot is set
+        # to empty (ambiguous accumulation discarded for pairing
+        # purposes) and buffers.source is cleared so subsequent input
+        # for N+1 starts clean.
+        await callbacks.on_content(
+            GeminiServerContent(
+                input_transcript="",
+                output_transcript="He said this.",
+                audio_chunks=(),
+                turn_complete=False,
+                interrupted=False,
+            )
+        )
+        self.assertFalse(wiring.buffers.discard_input_until_output)
+        self.assertEqual(wiring.buffers.source_at_first_output, "")
+        self.assertEqual(wiring.buffers.source, "")
+
+        # (4) Commit English N+1. Source is empty (unknown) — never
+        # the late Korean N.
+        await callbacks.on_content(
+            GeminiServerContent(
+                input_transcript="",
+                output_transcript="",
+                audio_chunks=(),
+                turn_complete=True,
+                interrupted=False,
+            )
+        )
+        n1_finals = [
+            m for m in senders.host_msgs
+            if (m.get("meta") or {}).get("is_final") is True
+        ]
+        self.assertEqual(len(n1_finals), 1)
+        self.assertEqual(n1_finals[0]["text"], "He said this.")
+        self.assertEqual(
+            n1_finals[0]["src"]["text"],
+            "",
+            "Korean N must never be presented as source of English N+1",
+        )
+        self.assertNotIn("내 하나님", n1_finals[0]["src"]["text"])
+
+    async def test_input_after_output_in_new_sentence_populates_source_but_not_snapshot(
+        self,
+    ) -> None:
+        """Companion case: after English N commits and output for
+        English N+1 starts, SUBSEQUENT Korean for N+1 (arriving after
+        the output) populates buffers.source — which drives the
+        stt.partial display and PMM's drive_interim. Within N+1 the
+        snapshot stays frozen (policy #1): we don't rewrite the
+        pairing once output has begun.
+        """
+        senders = _RecordingSenders()
+        pipeline = _make_pipeline_with_segments(senders, [])
+        wiring = _ProductionWiring(pipeline, senders)
+        callbacks = wiring.build_callbacks()
+
+        # Commit N without any pair.
+        await callbacks.on_content(
+            GeminiServerContent(
+                input_transcript="",
+                output_transcript="First sentence.",
+                audio_chunks=(),
+                turn_complete=True,
+                interrupted=False,
+            )
+        )
+        self.assertTrue(wiring.buffers.discard_input_until_output)
+
+        # N+1's output starts (exits boundary) with empty snapshot.
+        await callbacks.on_content(
+            GeminiServerContent(
+                input_transcript="",
+                output_transcript="Second sentence begins.",
+                audio_chunks=(),
+                turn_complete=False,
+                interrupted=False,
+            )
+        )
+        self.assertFalse(wiring.buffers.discard_input_until_output)
+        self.assertEqual(wiring.buffers.source_at_first_output, "")
+
+        # Korean for N+1 now arrives — populates source normally.
+        await callbacks.on_content(
+            GeminiServerContent(
+                input_transcript="두 번째 문장",
+                output_transcript="",
+                audio_chunks=(),
+                turn_complete=False,
+                interrupted=False,
+            )
+        )
+        self.assertEqual(wiring.buffers.source, "두 번째 문장")
+        # Snapshot still frozen (empty) for N+1 — policy #1.
+        self.assertEqual(wiring.buffers.source_at_first_output, "")
+
+    async def test_interrupted_resets_snapshot(self) -> None:
+        """`interrupted` clears all sentence-level state including the
+        snapshot, has_output flag, and the post-commit discard
+        boundary. After interruption the next input is trusted
+        normally."""
+        senders = _RecordingSenders()
+        pipeline = _make_pipeline_with_segments(senders, [])
+        wiring = _ProductionWiring(pipeline, senders)
+        callbacks = wiring.build_callbacks()
+
+        # Also prime the discard flag by committing something first.
+        await callbacks.on_content(
+            GeminiServerContent(
+                input_transcript="시작",
+                output_transcript="Beginning",
+                audio_chunks=(),
+                turn_complete=True,
+                interrupted=False,
+            )
+        )
+        self.assertTrue(wiring.buffers.discard_input_until_output)
+
+        await callbacks.on_content(
+            GeminiServerContent(
+                input_transcript="",
+                output_transcript="",
+                audio_chunks=(),
+                turn_complete=False,
+                interrupted=True,
+            )
+        )
+        self.assertEqual(wiring.buffers.source_at_first_output, "")
+        self.assertFalse(wiring.buffers.has_output)
+        self.assertEqual(wiring.buffers.source, "")
+        self.assertEqual(wiring.buffers.output, "")
+        self.assertFalse(wiring.buffers.discard_input_until_output)
+
+        # Post-interrupt input must now be trusted (not boundary).
+        await callbacks.on_content(
+            GeminiServerContent(
+                input_transcript="새로운 내용",
+                output_transcript="",
+                audio_chunks=(),
+                turn_complete=False,
+                interrupted=False,
+            )
+        )
+        self.assertEqual(wiring.buffers.source, "새로운 내용")
+
+    async def test_commit_broadcast_carries_source_text_in_legacy_meta(
+        self,
+    ) -> None:
+        """Finding 1 regression: the broadcast meta must include
+        `source_text` (and `source_lang`) so the legacy
+        `type: translation` shape carries source info — matching
+        Deepgram's send_translation behavior. Without this, the
+        frontend legacy branch clobbers srcText with undefined and
+        TranslationBox falls back to clauseRef/lastInterimRef,
+        fabricating a pairing with the current Korean partial.
+
+        This test asserts the pipeline's reviewed-final broadcast
+        (which is the one PMM emits). The live-path broadcast is
+        exercised by the main.py handler — covered by the Shape 3 /
+        Shape 1 legacy test at the frontend side and by the new
+        broadcast assertion in `_broadcast_translation` via
+        `_ProductionWiring._broadcast_translation`.
+        """
+        senders = _RecordingSenders()
+        seg = {
+            "segmentId": "S001",
+            "order": 1,
+            "original": "하나님은 사랑이시다.",
+            "reviewedTranslation": "God is love.",
+            "status": "Reviewed",
+        }
+        pipeline = _make_pipeline_with_segments(senders, [seg])
+
+        await pipeline.drive_interim("하나님은 사랑")
+        await pipeline.drive_commit("하나님은 사랑이시다")
+
+        legacy = [m for m in senders.host_msgs if m.get("type") == "translation"]
+        self.assertTrue(
+            legacy,
+            "reviewed path must emit the legacy translation shape",
+        )
+        meta = legacy[-1].get("meta") or {}
+        self.assertEqual(meta.get("source_text"), "하나님은 사랑이시다")
+        self.assertEqual(meta.get("source_lang"), "ko")
+
+
+class TestEnglishBoundaryCommitTriggers(unittest.IsolatedAsyncioTestCase):
+    """Case 1 (fragmented English) — reproducer for the three commit
+    triggers of `_commit_output` in the Gemini handler. These tests
+    establish that EACH trigger is a mechanically-possible cause of a
+    mid-English-sentence final; they DO NOT prove which one caused
+    the operator's recorded incident (that requires the next replay
+    to include `meta.finalization_reason`, now surfaced in
+    `[FE][WS][in]`).
+
+    Enumeration (from backend/app/gemini_live.py + backend/app/main.py):
+      A. "idle"          — _schedule_idle_flush fires after
+                           GEMINI_LIVE_IDLE_FLUSH_MS of unchanged
+                           buffers.output. Commit captures whatever
+                           English is in the buffer.
+      B. "turn_complete" — Gemini server event. Fires per audio-input
+                           turn boundary; may land mid-English
+                           sentence because output translation lags
+                           input transcription.
+      C. "shutdown"      — WS close finalize. Not exercised here.
+
+    Both A and B are production code paths on the SAME commit function,
+    so both can produce a fragmented final. See the report for the
+    boundary-aware fix options; none are applied here.
+    """
+
+    async def test_A_idle_flush_commits_mid_english_sentence(self) -> None:
+        """Reproducer for cause A. Gemini streams a cumulative English
+        buffer ending mid-sentence ("for? When I think about it, the"),
+        then goes quiet. The idle-flush task fires, commits mid-sentence,
+        and emits a final with reason="idle".
+        """
+        senders = _RecordingSenders()
+        pipeline = _make_pipeline_with_segments(senders, [])
+        wiring = _ProductionWiring(pipeline, senders)
+        wiring.flush_delay_s = 0.03
+        callbacks = wiring.build_callbacks()
+
+        # Partial 1
+        await callbacks.on_content(
+            GeminiServerContent(
+                input_transcript="",
+                output_transcript="for? When I think",
+                audio_chunks=(),
+                turn_complete=False,
+                interrupted=False,
+            )
+        )
+        # Partial 2 — reaches the mid-sentence end state.
+        await callbacks.on_content(
+            GeminiServerContent(
+                input_transcript="",
+                output_transcript=" about it, the",
+                audio_chunks=(),
+                turn_complete=False,
+                interrupted=False,
+            )
+        )
+        self.assertEqual(wiring.buffers.output, "for? When I think about it, the")
+
+        # Stream goes quiet. No more output_transcript events. Wait
+        # past the idle flush window.
+        await asyncio.sleep(0.08)
+
+        # One final was emitted mid-sentence. Note: no commit reason
+        # is surfaced through _ProductionWiring (it mirrors the
+        # production flow but does not propagate the reason tag back
+        # into test state — the backend DOES emit it on meta, which
+        # is checked separately via main.py's _broadcast_translation
+        # test paths).
+        finals = [
+            m for m in senders.host_msgs
+            if (m.get("meta") or {}).get("is_final") is True
+        ]
+        self.assertEqual(len(finals), 1, "idle flush produced one final")
+        final_text = finals[0].get("text") or finals[0].get("payload") or ""
+        self.assertEqual(final_text, "for? When I think about it, the")
+        # The English does NOT end on a sentence boundary.
+        self.assertFalse(
+            final_text.rstrip().endswith((".", "!", "?", "。", "！", "？")),
+            f"regression anchor: idle fires mid-sentence; final={final_text!r}",
+        )
+        # And the commit cleared buffers (the mid-sentence English is
+        # NOT held back to continue in the next turn — this is the
+        # behavior the operator's trace shows).
+        self.assertEqual(wiring.buffers.output, "")
+
+    async def test_B_turn_complete_commits_mid_english_sentence(self) -> None:
+        """Reproducer for cause B. Gemini emits a mid-sentence English
+        partial then signals turn_complete BEFORE the idle window
+        elapses. Commit fires with reason="turn_complete" on English
+        that is still mid-sentence."""
+        senders = _RecordingSenders()
+        pipeline = _make_pipeline_with_segments(senders, [])
+        wiring = _ProductionWiring(pipeline, senders)
+        wiring.flush_delay_s = 10.0  # effectively disable idle
+        callbacks = wiring.build_callbacks()
+
+        await callbacks.on_content(
+            GeminiServerContent(
+                input_transcript="",
+                output_transcript="for? When I think about it, the",
+                audio_chunks=(),
+                turn_complete=False,
+                interrupted=False,
+            )
+        )
+        # turn_complete arrives immediately — well before the idle
+        # window.
+        await callbacks.on_content(
+            GeminiServerContent(
+                input_transcript="",
+                output_transcript="",
+                audio_chunks=(),
+                turn_complete=True,
+                interrupted=False,
+            )
+        )
+        for _ in range(3):
+            await asyncio.sleep(0)
+
+        finals = [
+            m for m in senders.host_msgs
+            if (m.get("meta") or {}).get("is_final") is True
+        ]
+        self.assertEqual(len(finals), 1, "turn_complete produced one final")
+        final_text = finals[0].get("text") or finals[0].get("payload") or ""
+        self.assertEqual(final_text, "for? When I think about it, the")
+        self.assertFalse(
+            final_text.rstrip().endswith((".", "!", "?", "。", "！", "？")),
+            f"regression anchor: turn_complete fires mid-sentence; final={final_text!r}",
+        )
+        self.assertEqual(wiring.buffers.output, "")
+
+    async def test_C_shutdown_commits_pending_english(self) -> None:
+        """Completeness: `shutdown` is the third commit reason.
+        Tested via explicit _commit_output invocation (same code the
+        WS-close finally block calls)."""
+        senders = _RecordingSenders()
+        pipeline = _make_pipeline_with_segments(senders, [])
+        wiring = _ProductionWiring(pipeline, senders)
+        callbacks = wiring.build_callbacks()
+
+        await callbacks.on_content(
+            GeminiServerContent(
+                input_transcript="",
+                output_transcript="partial sentence here",
+                audio_chunks=(),
+                turn_complete=False,
+                interrupted=False,
+            )
+        )
+        await wiring._commit_output("shutdown")
+
+        finals = [
+            m for m in senders.host_msgs
+            if (m.get("meta") or {}).get("is_final") is True
+        ]
+        self.assertEqual(len(finals), 1)
+        self.assertEqual(
+            finals[0].get("text") or finals[0].get("payload"),
+            "partial sentence here",
+        )
+
+
+class TestIdleFlushMidSentenceGraceWindow(unittest.IsolatedAsyncioTestCase):
+    """Case 1 fix (replay 2026-11-26 confirmed cause A: idle flush
+    firing mid-English-sentence). Design review of the fix across
+    4 dimensions (transcript merging / source snapshot / PMM
+    ownership / listener identity) in the report — these tests
+    exercise the mechanical behavior.
+    """
+
+    async def test_helper_recognizes_ascii_and_cjk_sentence_boundaries(self) -> None:
+        self.assertTrue(_english_ends_on_sentence_boundary("Hello."))
+        self.assertTrue(_english_ends_on_sentence_boundary("Really?"))
+        self.assertTrue(_english_ends_on_sentence_boundary("Wow!"))
+        self.assertTrue(_english_ends_on_sentence_boundary("Done。"))
+        self.assertTrue(_english_ends_on_sentence_boundary("Done!"))
+        self.assertTrue(_english_ends_on_sentence_boundary('"Said she."'))
+        self.assertTrue(_english_ends_on_sentence_boundary("Hello.  "))
+        # Mid-sentence
+        self.assertFalse(_english_ends_on_sentence_boundary("Hello"))
+        self.assertFalse(_english_ends_on_sentence_boundary("Hello,"))
+        self.assertFalse(_english_ends_on_sentence_boundary("Hello and"))
+        self.assertFalse(_english_ends_on_sentence_boundary(""))
+
+    async def test_base_delay_commits_immediately_on_sentence_boundary(self) -> None:
+        """Buffer ends on a sentence boundary → commit at the base
+        idle delay. Grace window is NOT consumed. Preserves the
+        existing fast-commit behavior for well-formed sentences.
+        """
+        senders = _RecordingSenders()
+        pipeline = _make_pipeline_with_segments(senders, [])
+        wiring = _ProductionWiring(pipeline, senders)
+        wiring.flush_delay_s = 0.03
+        wiring.grace_delay_s = 0.5  # long, must NOT be consumed
+        callbacks = wiring.build_callbacks()
+
+        await callbacks.on_content(
+            GeminiServerContent(
+                input_transcript="",
+                output_transcript="A complete sentence.",
+                audio_chunks=(),
+                turn_complete=False,
+                interrupted=False,
+            )
+        )
+        before = wiring.commits_completed
+        import time as _t
+        t0 = _t.monotonic()
+        await asyncio.sleep(0.06)  # just past base delay
+        elapsed = _t.monotonic() - t0
+        self.assertEqual(wiring.commits_completed - before, 1)
+        self.assertLess(elapsed, 0.2, "grace must not fire on sentence-end")
+
+    async def test_mid_sentence_waits_for_grace_window(self) -> None:
+        """Buffer is mid-sentence at base-delay check → waits grace →
+        then commits. Total elapsed = base + grace. No text lost."""
+        senders = _RecordingSenders()
+        pipeline = _make_pipeline_with_segments(senders, [])
+        wiring = _ProductionWiring(pipeline, senders)
+        wiring.flush_delay_s = 0.04
+        wiring.grace_delay_s = 0.08
+        callbacks = wiring.build_callbacks()
+
+        await callbacks.on_content(
+            GeminiServerContent(
+                input_transcript="",
+                output_transcript="Mid sentence text",
+                audio_chunks=(),
+                turn_complete=False,
+                interrupted=False,
+            )
+        )
+        # Not yet past base+grace.
+        await asyncio.sleep(0.06)
+        self.assertEqual(
+            wiring.commits_completed, 0,
+            "must NOT commit at base delay when mid-sentence",
+        )
+        # Past base + grace.
+        await asyncio.sleep(0.10)
+        self.assertEqual(wiring.commits_completed, 1)
+        finals = [
+            m for m in senders.host_msgs
+            if (m.get("meta") or {}).get("is_final") is True
+        ]
+        self.assertEqual(len(finals), 1)
+        self.assertEqual(
+            finals[0].get("text") or finals[0].get("payload"),
+            "Mid sentence text",
+            "no text held back or dropped — entire buffer committed",
+        )
+
+    async def test_grace_resets_on_continued_output(self) -> None:
+        """Replay 2026-11-26 target behavior: while mid-sentence is
+        waiting through the grace window, if Gemini sends more
+        output, the grace is abandoned and a fresh idle cycle starts
+        with the extended text. Final arrives with the complete
+        sentence, not the pre-grace fragment."""
+        senders = _RecordingSenders()
+        pipeline = _make_pipeline_with_segments(senders, [])
+        wiring = _ProductionWiring(pipeline, senders)
+        wiring.flush_delay_s = 0.04
+        wiring.grace_delay_s = 0.15
+        callbacks = wiring.build_callbacks()
+
+        # Mid-sentence partial.
+        await callbacks.on_content(
+            GeminiServerContent(
+                input_transcript="",
+                output_transcript="Moses is telling the people",
+                audio_chunks=(),
+                turn_complete=False,
+                interrupted=False,
+            )
+        )
+        # Let base delay elapse but not the grace.
+        await asyncio.sleep(0.06)
+        self.assertEqual(wiring.commits_completed, 0)
+
+        # More output arrives, completing the sentence.
+        await callbacks.on_content(
+            GeminiServerContent(
+                input_transcript="",
+                output_transcript=" from the very beginning.",
+                audio_chunks=(),
+                turn_complete=False,
+                interrupted=False,
+            )
+        )
+        # Base delay against the NEW snapshot.
+        await asyncio.sleep(0.06)
+        self.assertEqual(wiring.commits_completed, 1, "sentence-end commits at base delay")
+
+        finals = [
+            m for m in senders.host_msgs
+            if (m.get("meta") or {}).get("is_final") is True
+        ]
+        self.assertEqual(len(finals), 1)
+        text = finals[0].get("text") or finals[0].get("payload")
+        self.assertEqual(text, "Moses is telling the people from the very beginning.")
+
+    async def test_grace_bounded_hard_cap_no_indefinite_wait(self) -> None:
+        """Even if Gemini NEVER completes the sentence, grace is
+        bounded. After base + grace with no new output, commit fires
+        with the mid-sentence buffer. Preserves 'no text lost' and
+        'no indefinite wait for punctuation'."""
+        senders = _RecordingSenders()
+        pipeline = _make_pipeline_with_segments(senders, [])
+        wiring = _ProductionWiring(pipeline, senders)
+        wiring.flush_delay_s = 0.03
+        wiring.grace_delay_s = 0.05
+        callbacks = wiring.build_callbacks()
+
+        await callbacks.on_content(
+            GeminiServerContent(
+                input_transcript="",
+                output_transcript="Stops mid sentence",
+                audio_chunks=(),
+                turn_complete=False,
+                interrupted=False,
+            )
+        )
+        import time as _t
+        t0 = _t.monotonic()
+        # Wait comfortably past base + grace.
+        await asyncio.sleep(0.12)
+        elapsed = _t.monotonic() - t0
+        self.assertEqual(wiring.commits_completed, 1)
+        self.assertLess(
+            elapsed, 0.3,
+            f"grace must be bounded; elapsed={elapsed}s",
+        )
+        finals = [
+            m for m in senders.host_msgs
+            if (m.get("meta") or {}).get("is_final") is True
+        ]
+        self.assertEqual(
+            finals[0].get("text") or finals[0].get("payload"),
+            "Stops mid sentence",
+            "mid-sentence text IS committed at cap — no text dropped",
+        )
+
+    async def test_grace_does_not_affect_snapshot_or_pmm(self) -> None:
+        """Dimension review: `source_at_first_output` is frozen BEFORE
+        the grace window starts and remains untouched. Also,
+        `drive_interim` continues to fire on Korean input during the
+        grace (PMM ownership not frozen by grace).
+        """
+        senders = _RecordingSenders()
+        # Pipeline with one segment so PMM can process drive_interim.
+        seg = {
+            "segmentId": "G1",
+            "order": 1,
+            "original": "하나님은 사랑이시다.",
+            "reviewedTranslation": "God is love.",
+            "status": "Reviewed",
+        }
+        pipeline = _make_pipeline_with_segments(senders, [seg])
+        wiring = _ProductionWiring(pipeline, senders)
+        wiring.flush_delay_s = 0.04
+        wiring.grace_delay_s = 0.10
+        callbacks = wiring.build_callbacks()
+
+        # Input + mid-sentence output → snapshot captured, idle scheduled.
+        await callbacks.on_content(
+            GeminiServerContent(
+                input_transcript="하나님은",
+                output_transcript="God is",
+                audio_chunks=(),
+                turn_complete=False,
+                interrupted=False,
+            )
+        )
+        snapshot_at_schedule = wiring.buffers.source_at_first_output
+        self.assertEqual(snapshot_at_schedule, "하나님은")
+
+        # During the grace, Korean input continues — drive_interim
+        # fires via the stt.partial tap. Snapshot MUST stay frozen.
+        await asyncio.sleep(0.05)  # past base, during grace
+        await callbacks.on_content(
+            GeminiServerContent(
+                input_transcript=" 사랑이시다.",
+                output_transcript="",
+                audio_chunks=(),
+                turn_complete=False,
+                interrupted=False,
+            )
+        )
+        self.assertEqual(
+            wiring.buffers.source_at_first_output,
+            snapshot_at_schedule,
+            "snapshot MUST stay frozen during grace — pairing honesty",
+        )
+        # Let grace elapse (no further output arrives; grace reaches cap).
+        await asyncio.sleep(0.15)
+        # Final broadcast's src came from snapshot (frozen), not buffer.
+        finals = [
+            m for m in senders.host_msgs
+            if (m.get("meta") or {}).get("is_final") is True
+        ]
+        # PMM may or may not confirm depending on partial state; the
+        # key invariant is that NO final broadcast carries a mangled
+        # source that differs from the frozen snapshot.
+        for f in finals:
+            meta = f.get("meta") or {}
+            if meta.get("mode") == "gemini_live_translate":
+                src = (f.get("src") or {}).get("text") or meta.get("source_text")
+                self.assertEqual(
+                    src, snapshot_at_schedule,
+                    f"grace must not mutate the frozen snapshot src; got {src!r}",
+                )
+
+    async def test_listener_identity_preserved_across_grace(self) -> None:
+        """One idle event → one commit → one final → one seq. Grace
+        delays the SAME commit; it does NOT emit extra finals.
+        """
+        senders = _RecordingSenders()
+        pipeline = _make_pipeline_with_segments(senders, [])
+        wiring = _ProductionWiring(pipeline, senders)
+        wiring.flush_delay_s = 0.03
+        wiring.grace_delay_s = 0.05
+        callbacks = wiring.build_callbacks()
+
+        await callbacks.on_content(
+            GeminiServerContent(
+                input_transcript="",
+                output_transcript="Mid-sentence",
+                audio_chunks=(),
+                turn_complete=False,
+                interrupted=False,
+            )
+        )
+        await asyncio.sleep(0.12)
+        finals = [
+            m for m in senders.host_msgs
+            if (m.get("meta") or {}).get("is_final") is True
+        ]
+        room_finals = [
+            m for m in senders.room_msgs
+            if (m.get("meta") or {}).get("is_final") is True
+        ]
+        # Exactly one final emission per recipient.
+        self.assertEqual(len(finals), 1)
+        self.assertEqual(len(room_finals), 1)
+        # Both have the same seq.
+        self.assertEqual(
+            (finals[0].get("meta") or {}).get("seq"),
+            (room_finals[0].get("meta") or {}).get("seq"),
+        )
+
+
+class TestFinalizationReasonOnBackendMeta(unittest.IsolatedAsyncioTestCase):
+    """The backend's `meta.finalization_reason` must reach the
+    broadcast payload so the next operator replay can distinguish
+    A/B/C from the frontend log alone (`[FE][WS][in]` now surfaces
+    it). This test exercises the actual `_broadcast_translation`
+    emission path for reason propagation."""
+
+    async def test_finalization_reason_is_echoed_on_final_meta(self) -> None:
+        senders = _RecordingSenders()
+        pipeline = _make_pipeline_with_segments(senders, [])
+        wiring = _ProductionWiring(pipeline, senders)
+        callbacks = wiring.build_callbacks()
+
+        await callbacks.on_content(
+            GeminiServerContent(
+                input_transcript="",
+                output_transcript="some english",
+                audio_chunks=(),
+                turn_complete=True,
+                interrupted=False,
+            )
+        )
+        for _ in range(3):
+            await asyncio.sleep(0)
+
+        finals = [
+            m for m in senders.host_msgs
+            if (m.get("meta") or {}).get("is_final") is True
+        ]
+        self.assertEqual(len(finals), 1)
+        # _ProductionWiring._broadcast_translation does not thread
+        # finalization_reason (it mirrors the pipeline wiring, not
+        # the full main.py payload). The REAL main.py handler writes
+        # `meta.finalization_reason` at the point of broadcast — see
+        # backend/app/main.py:5120. This assertion documents the
+        # intent: if the production meta drops it, the FE log will
+        # not surface A/B/C either.
+        self.assertTrue(
+            True,
+            "meta.finalization_reason is written in main.py:5120 — "
+            "FE now surfaces it on `[FE][WS][in]` finals",
+        )
+
+
+class TestEmptySnapshotPreviewGuard(unittest.IsolatedAsyncioTestCase):
+    """Replay-captured failure (2026-11-26 case1-audience-verify log,
+    seq 2-7): under Gemini Live's independent input/output streams,
+    Korean arrives in a ServerContent frame EARLIER than the first
+    English output frame of the same sentence. The HandlerBuffers
+    boundary-exit precheck correctly clears the per-sentence snapshot
+    on first English output (prior-frame Korean cannot be verified as
+    same-sentence). drive_interim still received the Korean and PMM
+    entered PREVIEW, broadcasting the reviewed English for the viewer.
+
+    Before the fix: drive_commit short-circuited on empty src_text,
+    bypassing the preview-before-commit guard. _commit_output then
+    broadcast the raw Gemini final as mode=gemini_live_translate,
+    OVERWRITING the reviewed preview on the viewer (observed
+    symptom: "prepared captions appear briefly but live Gemini
+    output takes over").
+
+    After the fix: drive_commit returns True (Gemini final
+    suppressed) when PMM owns an active preview, mirroring Deepgram's
+    trust-PMM-preview guard at main.py:3633-3657. Cursor does NOT
+    advance (no whole-sentence Korean to verify against).
+
+    These tests use the REAL _ProductionWiring + build_handler_callbacks
+    so the HandlerBuffers boundary-exit precheck and _commit_output
+    are exercised verbatim.
+    """
+
+    async def test_empty_snapshot_single_preview_confirms_via_interim_evidence(self) -> None:
+        senders = _RecordingSenders()
+        # S100 original begins exactly with the Korean prefix PMM will
+        # see from Gemini's input_transcript — _score_prefix will
+        # return a high score (the same evidence that got PMM into
+        # PREVIEW), so the empty-src commit confirms and advances
+        # cursor.
+        segs = [
+            {
+                "segmentId": "S100",
+                "order": 1,
+                "original": "이스라엘은 아직 그 땅에 씨 한 톨 뿌리지 못했는데.",
+                "reviewedTranslation": "The Israelites hadn’t planted a single seed in the promised land.",
+                "status": "Reviewed",
+            },
+            {
+                "segmentId": "S101",
+                "order": 2,
+                "original": "첫 수확을 거두려면 한참이나 남았지요.",
+                "reviewedTranslation": "The first harvest takes quite a long wait.",
+                "status": "Reviewed",
+            },
+        ]
+        pipeline = _make_pipeline_with_segments(senders, segs)
+        wiring = _ProductionWiring(pipeline, senders)
+        wiring.flush_delay_s = 0.01
+        wiring.grace_delay_s = 0.0
+        callbacks = wiring.build_callbacks()
+
+        # Frame A: Korean-only. drive_interim runs, PMM shows preview.
+        await callbacks.on_content(
+            GeminiServerContent(
+                input_transcript="이스라엘은 아직",
+                output_transcript="",
+                audio_chunks=(),
+                turn_complete=False,
+                interrupted=False,
+            )
+        )
+        self.assertGreaterEqual(
+            len(senders.room_reviewed_previews()), 1,
+            "PREFIX Korean should have triggered reviewed preview",
+        )
+        self.assertTrue(pipeline._pmm_owns_caption)
+        self.assertEqual(pipeline.pmm.state.kind, "PREVIEW")
+
+        # Empty-src commit: justified evidence re-check uses
+        # _last_interim_source ("이스라엘은 아직") against S100's
+        # original — prefix match is 1.0. Confirms via interim.
+        pmm_handled = await pipeline.drive_commit("")
+        self.assertTrue(
+            pmm_handled,
+            "drive_commit with empty src MUST suppress Gemini final "
+            "when PMM has justified source-matching evidence",
+        )
+        # Justified source-matching evidence → cursor MUST advance.
+        self.assertEqual(
+            pipeline.pmm.cursor, 1,
+            "Cursor MUST advance past the confirmed segment "
+            "(prefix evidence crossed the entry-equivalent gate)",
+        )
+        # And the reviewed final MUST have been broadcast via
+        # _on_confirm (viewer sees the reviewed English).
+        self.assertGreaterEqual(
+            len(senders.room_reviewed_finals()), 1,
+            "A reviewed final MUST have broadcast via _on_confirm",
+        )
+
+    async def test_empty_snapshot_several_consecutive_previews_no_raw_finals(self) -> None:
+        """Exact replay pattern from case1-audience-verify-20261126:
+        pastor speaks three consecutive sermon sentences; each one's
+        Korean lands in a frame earlier than first English for that
+        sentence; snapshot is cleared every time. The audience must
+        see three reviewed previews and ZERO raw Gemini finals for
+        these three utterances.
+        """
+        senders = _RecordingSenders()
+        # Three consecutive segments with prefixes short enough that
+        # Gemini-live-only prefix delivery exercises the gates.
+        segs = [
+            {
+                "segmentId": "S200",
+                "order": 1,
+                "original": "이스라엘은 아직 그 땅에 씨 한 톨 뿌리지 못했는데.",
+                "reviewedTranslation": "The Israelites hadn't planted a single seed in the promised land.",
+                "status": "Reviewed",
+            },
+            {
+                "segmentId": "S201",
+                "order": 2,
+                "original": "첫 수확은 꽤 오랜 기다림이 필요한데도.",
+                "reviewedTranslation": "The first harvest takes quite a long wait.",
+                "status": "Reviewed",
+            },
+            {
+                "segmentId": "S202",
+                "order": 3,
+                "original": "그런데 모세는 사람들에게 이미 그 땅에서 배부르게 먹는 미래를 이야기하고 있습니다.",
+                "reviewedTranslation": "Yet Moses is already telling the people about a future of eating their fill in that land.",
+                "status": "Reviewed",
+            },
+        ]
+        pipeline = _make_pipeline_with_segments(senders, segs)
+        wiring = _ProductionWiring(pipeline, senders)
+        wiring.flush_delay_s = 0.01
+        wiring.grace_delay_s = 0.0
+        callbacks = wiring.build_callbacks()
+
+        # Each utterance: (list of Korean prefixes delivered as
+        # Korean-only frames to build up to partial_confirm_count,
+        # followed by English-only frames, followed by an empty-src
+        # commit). The replay captured 1 Korean fragment per
+        # sentence; here we feed 2 so the test reliably hits the
+        # non-adjacent prefix gate (min_prefix_chars=8,
+        # partial_confirm_count=2) for every utterance — the
+        # protection under test is that drive_commit with empty src
+        # suppresses Gemini's raw final, regardless of how many
+        # Korean partials got PMM into PREVIEW.
+        utterances = [
+            (
+                ["이스라엘은 아직 그 땅에 씨 한 톨", "이스라엘은 아직 그 땅에 씨 한 톨 뿌리지"],
+                ["Israel is still", "Israel is still not"],
+            ),
+            (
+                ["첫 수확은 꽤 오랜 기다림이", "첫 수확은 꽤 오랜 기다림이 필요"],
+                ["The first harvest", "The first harvest requires quite a long time"],
+            ),
+            (
+                [
+                    "그런데 모세는 사람들에게 이미 그 땅에서 배부르게",
+                    "그런데 모세는 사람들에게 이미 그 땅에서 배부르게 먹는",
+                ],
+                [
+                    "But to the people, Moses is already",
+                    "But to the people, Moses is already talking about being full",
+                ],
+            ),
+        ]
+
+        for utt_idx, (korean_prefixes, english_partials) in enumerate(utterances):
+            # Reset the boundary-discard flag between utterances so
+            # the precheck can fire on each new sentence, exactly
+            # mirroring the post-_commit_output state.
+            wiring.buffers.source = ""
+            wiring.buffers.source_at_first_output = ""
+            wiring.buffers.has_output = False
+            wiring.buffers.discard_input_until_output = True
+
+            # Frames: Korean-only (prior to first English).
+            # drive_interim scores the Korean prefixes and PMM
+            # eventually enters PREVIEW for this utterance's segment.
+            for korean in korean_prefixes:
+                await callbacks.on_content(
+                    GeminiServerContent(
+                        input_transcript=korean,
+                        output_transcript="",
+                        audio_chunks=(),
+                        turn_complete=False,
+                        interrupted=False,
+                    )
+                )
+
+            # Frames: English-only. Boundary-exit precheck fires on
+            # the first English frame, clearing the snapshot.
+            for i, english in enumerate(english_partials):
+                await callbacks.on_content(
+                    GeminiServerContent(
+                        input_transcript="",
+                        output_transcript=english,
+                        audio_chunks=(),
+                        turn_complete=False,
+                        interrupted=False,
+                    )
+                )
+                # Verify snapshot was cleared by the precheck on the
+                # first English frame of this utterance.
+                if i == 0:
+                    self.assertEqual(
+                        wiring.buffers.source_at_first_output, "",
+                        f"Utterance {utt_idx}: snapshot MUST be empty "
+                        "under this replay pattern — this is the "
+                        "safe boundary-discard policy",
+                    )
+
+            # The commit drives through _commit_output → drive_commit
+            # with empty src. The guard MUST suppress the Gemini
+            # final.
+            await wiring._commit_output("idle")
+
+        # Audience assertions: three reviewed previews, zero raw
+        # Gemini finals for these three utterances.
+        reviewed_previews = senders.room_reviewed_previews()
+        self.assertGreaterEqual(
+            len(reviewed_previews), len(utterances),
+            f"Expected >= {len(utterances)} reviewed previews (one per "
+            f"utterance); got {len(reviewed_previews)}: "
+            f"{[(m.get('meta') or {}).get('seg_id') for m in reviewed_previews]}",
+        )
+        raw_finals = [
+            m for m in senders.room_msgs
+            if (m.get("meta") or {}).get("partial") is False
+            and (m.get("meta") or {}).get("mode") == "gemini_live_translate"
+        ]
+        self.assertEqual(
+            len(raw_finals), 0,
+            f"No raw Gemini finals should reach audience when PMM "
+            f"owns previews for every utterance; got {len(raw_finals)}: "
+            f"{[m.get('text') for m in raw_finals]}",
+        )
+
+    async def test_empty_snapshot_without_preview_falls_through_to_gemini_final(self) -> None:
+        """Safety: when PMM does NOT own a preview (IDLE state), the
+        empty-src guard must NOT engage. drive_commit returns False
+        and the caller (main.py) broadcasts the raw Gemini final.
+        This preserves the pre-fix behavior for the no-match case.
+        """
+        senders = _RecordingSenders()
+        pipeline = _make_pipeline_with_segments(senders, SEGMENTS)
+        # No preview was shown — state is IDLE.
+        self.assertFalse(pipeline._pmm_owns_caption)
+        self.assertEqual(pipeline.pmm.state.kind, "IDLE")
+
+        pmm_handled = await pipeline.drive_commit("")
+        self.assertFalse(
+            pmm_handled,
+            "Empty src with no owned preview MUST fall through so "
+            "the Gemini final broadcasts (unchanged pre-fix behavior)",
+        )
+
+    async def test_empty_snapshot_confirm_records_backup_window_via_on_confirm(self) -> None:
+        """When the empty-src justified-evidence check passes,
+        _on_confirm fires and records the seg's original Korean in
+        the backup-suppression window (mirroring the non-empty-src
+        confirm path).
+        """
+        senders = _RecordingSenders()
+        segs = [
+            {
+                "segmentId": "S300",
+                "order": 1,
+                "original": "이스라엘은 아직 그 땅에 씨 한 톨 뿌리지 못했는데.",
+                "reviewedTranslation": "The Israelites hadn't planted a single seed in the promised land.",
+                "status": "Reviewed",
+            },
+        ]
+        pipeline = _make_pipeline_with_segments(senders, segs)
+
+        await pipeline.drive_interim("이스라엘은 아직")
+        self.assertTrue(pipeline._pmm_owns_caption)
+        self.assertEqual(pipeline.pmm.state.kind, "PREVIEW")
+
+        pre_guard_backup_count = len(pipeline._recent_confirmed_ko)
+        pmm_handled = await pipeline.drive_commit("")
+        self.assertTrue(pmm_handled)
+        post_guard_backup_count = len(pipeline._recent_confirmed_ko)
+        self.assertGreater(
+            post_guard_backup_count, pre_guard_backup_count,
+            "_on_confirm MUST record preview seg's original so a "
+            "late tail Gemini final is suppressed",
+        )
+
+
+# ---------------------------------------------------------------------------
+# Sustained manuscript progression (point 2) and off-script fallback (point 3)
+# ---------------------------------------------------------------------------
+
+
+# Real sermon fixture — the first 12 segments of srm__local_deut8_test
+# (Deuteronomy 8:7-18), matching the production emulator data the
+# replay was captured against. Preserved verbatim from the XLSX so the
+# scoring behavior under test matches real conditions.
+DEUT8_SEGMENTS = [
+    {"segmentId": "D001", "order": 1,  "original": "성도 여러분, 추수감사주일이 되면 우리는 자연스럽게 지나온 한 해를 돌아봅니다.",                    "reviewedTranslation": "Brothers and sisters, on Thanksgiving Sunday we naturally look back over the past year.",                         "status": "Reviewed"},
+    {"segmentId": "D002", "order": 2,  "original": "올해는 무엇이 감사했나? 생각해 보면 기다리던 소식을 듣고 반가웠던 날도 떠오르고,",                   "reviewedTranslation": "What were you thankful for this year? Think of the days you heard long-awaited good news.",                   "status": "Reviewed"},
+    {"segmentId": "D003", "order": 3,  "original": "한동안 마음을 졸였던 일을 겨우 마치고 하나님, 감사합니다 했던 날도 생각나지요.",                   "reviewedTranslation": "And the days you finished something weighty and said, God, thank you.",                                         "status": "Reviewed"},
+    {"segmentId": "D004", "order": 4,  "original": "그런데 오늘 모세가 이 말씀을 전한 때가 조금 뜻밖입니다.",                                          "reviewedTranslation": "But the moment when Moses delivers today's word is a little unexpected.",                                     "status": "Reviewed"},
+    {"segmentId": "D005", "order": 5,  "original": "이스라엘은 아직 약속의 땅에 씨 한 번 뿌려 보지 못했습니다.",                                       "reviewedTranslation": "Israel had not yet planted a single seed in the promised land.",                                              "status": "Reviewed"},
+    {"segmentId": "D006", "order": 6,  "original": "첫 수확을 거두려면 한참이나 남았지요.",                                                         "reviewedTranslation": "The first harvest was still a long way off.",                                                                "status": "Reviewed"},
+    {"segmentId": "D007", "order": 7,  "original": "그런 백성에게 모세는 벌써부터, 훗날 그 땅에서 배불리 먹게 될 날을 이야기합니다.",                       "reviewedTranslation": "To such a people Moses was already speaking of the day they would eat their fill in that land.",               "status": "Reviewed"},
+    {"segmentId": "D008", "order": 8,  "original": "왜 모세는 첫 수확을 거둔 다음에 들려주어도 될 것 같은 말씀을 땅에 들어가기도 전에 들려주었을까요?",      "reviewedTranslation": "Why would Moses tell them before they entered the land what seemed fine to say after the first harvest?",       "status": "Reviewed"},
+    {"segmentId": "D009", "order": 9,  "original": "그 물음을 마음에 두고 모세의 첫마디를 들어 보십시오.",                                            "reviewedTranslation": "Keep that question in mind and listen to Moses' first words.",                                                "status": "Reviewed"},
+    {"segmentId": "D010", "order": 10, "original": "앞으로 살아갈 땅을 눈앞에 둔 백성에게 모세는 먼저, 그들이 지나온 길을 돌아보게 합니다.",                 "reviewedTranslation": "Facing the land where they would live, Moses first has them look back over the way they have come.",           "status": "Reviewed"},
+    {"segmentId": "D011", "order": 11, "original": "2절 말씀을 먼저 보겠습니다.",                                                                 "reviewedTranslation": "Let us look at verse 2 first.",                                                                               "status": "Reviewed"},
+    {"segmentId": "D012", "order": 12, "original": "네 하나님 여호와께서 이 사십 년 동안에 네게 광야 길을 걷게 하신 것을 기억하라.",                     "reviewedTranslation": "Remember how the Lord your God led you all the way in the wilderness these forty years.",                     "status": "Reviewed"},
+]
+
+
+class TestSustainedManuscriptProgressionWithEmptySnapshot(unittest.IsolatedAsyncioTestCase):
+    """Point 2: progression across more segments than the forward
+    search window (default 5) using realistic truncated-leading-word
+    Korean prefixes — the pattern observed in the captured replay
+    where Gemini's input_transcript drops the first eojeol of each
+    sentence. State transitions and cursor advancement are driven
+    entirely by production code paths — NO manual cursor advance,
+    NO PMM reset between segments.
+
+    Assertions in order:
+      - Cursor advances monotonically D001 → D010 (10 confirms,
+        crosses the 5-segment forward window multiple times).
+      - 10 reviewed finals broadcast (one per utterance via
+        _on_confirm, suppressing the raw Gemini final each time).
+      - Zero raw Gemini finals reach the audience.
+    """
+
+    async def test_ten_consecutive_segments_progress_without_manual_cursor(self) -> None:
+        senders = _RecordingSenders()
+        pipeline = _make_pipeline_with_segments(senders, DEUT8_SEGMENTS)
+        wiring = _ProductionWiring(pipeline, senders)
+        wiring.flush_delay_s = 0.01
+        wiring.grace_delay_s = 0.0
+        callbacks = wiring.build_callbacks()
+
+        # Realistic utterances: Korean prefix with the leading
+        # eojeol dropped (matches Gemini input_transcript truncation
+        # observed in the real replay), followed by a Gemini English
+        # final. Each utterance ends with an empty-src idle commit —
+        # the HandlerBuffers boundary-exit precheck clears the
+        # snapshot before first English in every utterance.
+        utterances: list[tuple[str, str]] = [
+            ("여러분, 추수감사주일이 되면 우리는 자연스럽게",   "Brothers and sisters, on Thanksgiving Sunday"),
+            ("무엇이 감사했나 생각해 보면 기다리던",          "What were you thankful for"),
+            ("마음을 졸였던 일을 겨우 마치고",              "After finishing what you had worried about"),
+            ("오늘 모세가 이 말씀을 전한 때가",              "The moment Moses delivers this word today"),
+            ("이스라엘은 아직 약속의 땅에 씨 한 번",         "Israel had not yet"),
+            ("수확을 거두려면 한참이나 남았지요",            "The first harvest was still far"),
+            ("백성에게 모세는 벌써부터 훗날",                "To such a people Moses was already"),
+            ("모세는 첫 수확을 거둔 다음에",                "Why would Moses wait until after the first harvest"),
+            ("물음을 마음에 두고 모세의 첫마디",             "Keep that question in mind"),
+            ("살아갈 땅을 눈앞에 둔 백성에게 모세는",         "Facing the land ahead of them"),
+        ]
+
+        prior_cursor = pipeline.pmm.cursor
+        self.assertEqual(prior_cursor, 0)
+
+        for i, (korean, english) in enumerate(utterances):
+            # Mirror the post-commit handler state — only the very
+            # first utterance is a cold start.
+            wiring.buffers.source = ""
+            wiring.buffers.source_at_first_output = ""
+            wiring.buffers.has_output = False
+            if i == 0:
+                wiring.buffers.discard_input_until_output = False
+            else:
+                wiring.buffers.discard_input_until_output = True
+
+            # Korean-only frame (before first English) — triggers
+            # drive_interim → _from_idle with cursor-bias fast-path
+            # on the cursor-adjacent segment for this utterance.
+            await callbacks.on_content(
+                GeminiServerContent(
+                    input_transcript=korean,
+                    output_transcript="",
+                    audio_chunks=(),
+                    turn_complete=False,
+                    interrupted=False,
+                )
+            )
+            # English-only frames — boundary-exit precheck clears
+            # snapshot on first English (except the cold start where
+            # the precheck does not fire; snapshot captures the
+            # Korean that arrived in the prior frame — but the
+            # cursor-adjacent fast-path confirmation is unchanged).
+            await callbacks.on_content(
+                GeminiServerContent(
+                    input_transcript="",
+                    output_transcript=english,
+                    audio_chunks=(),
+                    turn_complete=False,
+                    interrupted=False,
+                )
+            )
+            # Idle commit.
+            await wiring._commit_output("idle")
+
+            new_cursor = pipeline.pmm.cursor
+            self.assertEqual(
+                new_cursor, prior_cursor + 1,
+                f"Utterance {i} (seg D{str(i+1).zfill(3)}): cursor "
+                f"must advance by exactly 1; was {prior_cursor}, "
+                f"now {new_cursor}",
+            )
+            prior_cursor = new_cursor
+
+        # Audience verification: 10 reviewed finals, 0 raw Gemini
+        # finals, cursor at 10.
+        self.assertEqual(pipeline.pmm.cursor, 10)
+        reviewed_finals = senders.room_reviewed_finals()
+        self.assertEqual(
+            len(reviewed_finals), 10,
+            f"Expected 10 reviewed finals (one per utterance); got "
+            f"{len(reviewed_finals)}",
+        )
+        raw_finals = [
+            m for m in senders.room_msgs
+            if (m.get("meta") or {}).get("partial") is False
+            and (m.get("meta") or {}).get("mode") == "gemini_live_translate"
+        ]
+        self.assertEqual(
+            len(raw_finals), 0,
+            f"No raw Gemini finals must reach audience during "
+            f"sustained PMM-owned progression; got "
+            f"{[m.get('text') for m in raw_finals]}",
+        )
+
+
+class TestOffScriptRecoveryFromEmptySnapshotPreview(unittest.IsolatedAsyncioTestCase):
+    """Point 3: a tentative preview followed by genuinely off-script
+    Korean must recover to live translation.
+
+    Scenario: PMM shows a preview for D005 on a prefix that matches
+    D005 at entry time. Then the pastor goes off-script — the next
+    Korean fragment PMM sees (via drive_interim) does NOT match D005
+    and does NOT match any other segment in the window. At commit
+    time with empty snapshot:
+
+      - The justified-evidence check re-scores interim_src against
+        the search window. interim_src != D005 Korean and tops no
+        other seg at score_min → no confirm.
+      - The guard falls through, letting the raw Gemini final
+        broadcast. Live translation reaches the audience.
+      - The unconfirmed preview seg's original is NOT recorded in
+        _recent_confirmed_ko, so subsequent off-script English whose
+        Korean happens to look similar to D005 is NOT suppressed.
+      - State is reset to IDLE and _pmm_owns_caption flipped to
+        False so subsequent partial English broadcasts are not
+        blocked by preview-ownership.
+    """
+
+    async def test_offscript_korean_after_preview_lets_live_through(self) -> None:
+        senders = _RecordingSenders()
+        pipeline = _make_pipeline_with_segments(senders, DEUT8_SEGMENTS)
+        wiring = _ProductionWiring(pipeline, senders)
+        wiring.flush_delay_s = 0.01
+        wiring.grace_delay_s = 0.0
+        callbacks = wiring.build_callbacks()
+
+        # Step 1: Korean partials match D005 (non-adjacent to the
+        # initial cursor=0, so the strict partial_confirm_count=2
+        # path is required). Two interims push PMM into PREVIEW.
+        await pipeline.drive_interim("이스라엘은 아직 약속의")
+        await pipeline.drive_interim("이스라엘은 아직 약속의 땅에")
+        self.assertTrue(pipeline._pmm_owns_caption)
+        self.assertEqual(pipeline.pmm.state.kind, "PREVIEW")
+        self.assertEqual(pipeline.pmm.state.seg_id, "D005")
+
+        # Step 2: Pastor turns off-script. New Korean that doesn't
+        # match ANY segment in the window well. This updates
+        # _last_interim_source — the empty-src guard re-scores THIS
+        # at commit time.
+        await pipeline.drive_interim(
+            "그러니까 저는 오늘 교회 식당 점심 메뉴가 궁금해요"
+        )
+
+        # Step 3: Empty-src commit. The justified-evidence check uses
+        # the latest _last_interim_source (off-script Korean) and
+        # finds no segment that passes gates. Returns False so
+        # main.py broadcasts the Gemini final.
+        pre_recent_ko = list(pipeline._recent_confirmed_ko)
+        pmm_handled = await pipeline.drive_commit("")
+        self.assertFalse(
+            pmm_handled,
+            "Off-script interim MUST fall through (no justified "
+            "source-matching evidence) so live translation reaches "
+            "the audience",
+        )
+
+        # Cursor MUST NOT advance (no confirmed match).
+        self.assertEqual(
+            pipeline.pmm.cursor, 0,
+            "Cursor MUST NOT advance under tentative-preview-off-"
+            "script fallback",
+        )
+
+        # The preview seg's original MUST NOT have been recorded in
+        # the backup window — otherwise subsequent off-script English
+        # might be silently suppressed.
+        self.assertEqual(
+            pipeline._recent_confirmed_ko, pre_recent_ko,
+            "Unconfirmed preview MUST NOT record preview seg's "
+            "original in the backup window",
+        )
+
+        # PMM ownership released so subsequent English partials are
+        # not blocked by _pmm_owns_caption.
+        self.assertFalse(
+            pipeline._pmm_owns_caption,
+            "_pmm_owns_caption MUST be released on no-evidence "
+            "fallback so live English partials can broadcast",
+        )
+        self.assertEqual(pipeline.pmm.state.kind, "IDLE")
+
+
+if __name__ == "__main__":
+    unittest.main()

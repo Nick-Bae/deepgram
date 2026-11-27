@@ -8,6 +8,7 @@ import {
   type StreamContext,
 } from "../utils/streamContext";
 import { enforceSecureProtocol } from "../utils/urls";
+import { resolveSrcPreserving } from "../utils/translationSrcPreservation";
 import { isTerminalRoomClose } from "./wsCloseClassify";
 
 type StartOptions = {
@@ -39,6 +40,13 @@ export type DeepgramTranslationEvent = {
   text: string;
   lang: string;
   seq: number;
+  // Session generation — identifies the socket session this seq was
+  // issued under. seq alone is not an identity key: the server
+  // resets its counter on reconnect, so two sessions can both have
+  // seq=1 with unrelated content. Downstream consumers should
+  // require `(gen, seq)` to match before inheriting state from a
+  // prior event.
+  gen: number;
   srcText?: string;
   srcLang?: string;
   meta?: Record<string, unknown>;
@@ -179,6 +187,11 @@ export function useDeepgramProducer(): DeepgramProducerController {
   const inputMutedRef = useRef(false);
   const lastInputLevelEmitRef = useRef(0);
   const fallbackSeqRef = useRef(0);
+  // Session generation — bumped on every socket open. Used as the
+  // identity key for srcText preservation so a reconnect (which
+  // resets the server-side seq counter to 1) cannot inherit the
+  // source text of a prior session's seq-1 event.
+  const sessionGenRef = useRef(0);
 
   function resetInputLevel(updateState = true) {
     inputLevelRef.current = 0;
@@ -291,6 +304,12 @@ export function useDeepgramProducer(): DeepgramProducerController {
 
       ws.onopen = () => {
         if (wsRef.current !== ws) return;
+        // New session — any prior lastTranslation state belongs to
+        // the previous session. Bump the generation so same-seq
+        // identity checks below only preserve src across duplicates
+        // WITHIN this session.
+        sessionGenRef.current += 1;
+        fallbackSeqRef.current = 0;
         reconnectAttemptRef.current = 0;
         terminalErrorRef.current = false;
         setErrorMsg(null);
@@ -382,32 +401,61 @@ export function useDeepgramProducer(): DeepgramProducerController {
           if (typeof msg.text === "string" && msg.mode) {
             const meta = msg.meta && typeof msg.meta === "object" ? msg.meta as Record<string, unknown> : {};
             const seq = typeof msg.seq === "number" ? msg.seq : ++fallbackSeqRef.current;
+            const gen = sessionGenRef.current;
             const text = msg.text || "";
+            const incomingSrc = typeof msg?.src?.text === "string" ? msg.src.text : undefined;
+            const incomingSrcLang = typeof msg?.src?.lang === "string" ? msg.src.lang : undefined;
             setLastCommit(text);
-            setLastTranslation({
-              text,
-              lang: typeof msg?.tgt?.lang === "string" ? msg.tgt.lang : "en",
-              seq,
-              srcText: typeof msg?.src?.text === "string" ? msg.src.text : undefined,
-              srcLang: typeof msg?.src?.lang === "string" ? msg.src.lang : undefined,
-              meta: {
-                ...meta,
-                is_final: typeof meta.is_final === "boolean" ? meta.is_final : msg.mode === "live",
-              },
+            // Source preservation — see resolveSrcPreserving doc.
+            setLastTranslation((prev) => {
+              const { srcText, srcLang } = resolveSrcPreserving({
+                prev,
+                gen,
+                seq,
+                incomingSrcText: incomingSrc,
+                incomingSrcLang,
+              });
+              return {
+                text,
+                lang: typeof msg?.tgt?.lang === "string" ? msg.tgt.lang : "en",
+                seq,
+                gen,
+                srcText,
+                srcLang,
+                meta: {
+                  ...meta,
+                  is_final: typeof meta.is_final === "boolean" ? meta.is_final : msg.mode === "live",
+                },
+              };
             });
           }
           if (msg.type === "translation") {
             const meta = msg.meta && typeof msg.meta === "object" ? msg.meta as Record<string, unknown> : {};
             const text = msg.payload || "";
             const seq = typeof meta.seq === "number" ? meta.seq : ++fallbackSeqRef.current;
+            const gen = sessionGenRef.current;
+            const incomingSrc = typeof meta.source_text === "string" ? meta.source_text : undefined;
+            const incomingSrcLang = typeof meta.source_lang === "string" ? meta.source_lang : undefined;
             setLastCommit(text);
-            setLastTranslation({
-              text,
-              lang: typeof msg.lang === "string" ? msg.lang : "en",
-              seq,
-              srcText: typeof meta.source_text === "string" ? meta.source_text : undefined,
-              srcLang: typeof meta.source_lang === "string" ? meta.source_lang : undefined,
-              meta,
+            // Same preservation logic for the legacy shape — see
+            // resolveSrcPreserving doc.
+            setLastTranslation((prev) => {
+              const { srcText, srcLang } = resolveSrcPreserving({
+                prev,
+                gen,
+                seq,
+                incomingSrcText: incomingSrc,
+                incomingSrcLang,
+              });
+              return {
+                text,
+                lang: typeof msg.lang === "string" ? msg.lang : "en",
+                seq,
+                gen,
+                srcText,
+                srcLang,
+                meta,
+              };
             });
           }
         } catch {}
