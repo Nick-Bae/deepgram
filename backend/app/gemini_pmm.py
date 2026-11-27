@@ -655,6 +655,29 @@ class GeminiPMMPipeline:
                 self._has_fresh_input_since_commit = False
                 self._last_interim_source = ""
                 self._pmm_owns_caption = False
+                return False
+            # Non-PREVIEW states (CANDIDATE, DEVIATED) under empty
+            # snapshot. Mirror the transition _on_commit would have
+            # made with non-empty text: progressive_matcher._on_commit
+            # returns INITIAL_STATE for IDLE / CANDIDATE / DEVIATED.
+            # DEVIATED is especially urgent to recover: _on_interim
+            # is a no-op in that state, so without this reset no
+            # future preview can fire until a non-empty-src commit
+            # arrives — and under Gemini Live's independent streams
+            # several consecutive sentences in a row may all commit
+            # with empty snapshot. Captured in replay 2026-11-27 seq
+            # 13→24 (eleven stuck DEVIATED broadcasts).
+            # No broadcast change, no cursor advance, no threshold
+            # change: just the state transition _on_commit would
+            # naturally have performed if the normal path had run.
+            if self.pmm.state.kind in ("CANDIDATE", "DEVIATED"):
+                _diag(
+                    "commit_non_preview_empty_src_state_reset",
+                    prev_state_kind=self.pmm.state.kind,
+                )
+                self.pmm.reset_for_next_utterance()
+                self._has_fresh_input_since_commit = False
+                self._last_interim_source = ""
             return False
         now_ms = int(time.time() * 1000)
         prior_state = self.pmm.state

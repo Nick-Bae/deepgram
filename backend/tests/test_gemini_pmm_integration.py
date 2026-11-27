@@ -3803,5 +3803,259 @@ class TestOffScriptRecoveryFromEmptySnapshotPreview(unittest.IsolatedAsyncioTest
         self.assertEqual(pipeline.pmm.state.kind, "IDLE")
 
 
+class TestDeviatedStateRecoversOnEmptySrcCommit(unittest.IsolatedAsyncioTestCase):
+    """Replay 2026-11-27 revealed a state-machine gap: after
+    `clear_preview reason=pmm_deviation` (seq 13), PMM entered
+    DEVIATED. All subsequent commits (seq 14-24, eleven in a row)
+    arrived with empty snapshot. drive_commit's empty-src branch
+    only handled PREVIEW; non-PREVIEW states were untouched. Since
+    `_on_interim` is a no-op in DEVIATED, PMM stayed stuck —
+    unable to re-engage even if the pastor returned to manuscript.
+
+    The fix mirrors `_on_commit`'s non-PREVIEW→INITIAL transition
+    (progressive_matcher.py:585-586) in the empty-src path: on
+    CANDIDATE or DEVIATED with empty commit snapshot, reset to
+    IDLE. No broadcast change, no cursor advance, no threshold
+    change — just the state transition the normal `pmm_advance`
+    path would have performed with non-empty text.
+    """
+
+    async def test_deviated_resets_to_idle_on_empty_src_commit(self) -> None:
+        from app.sermon_review.progressive_matcher import State
+        senders = _RecordingSenders()
+        pipeline = _make_pipeline_with_segments(senders, DEUT8_SEGMENTS)
+
+        # Simulate reaching DEVIATED (as happened at log line 310:
+        # clear_preview reason=pmm_deviation after S014 preview).
+        # Use State() directly instead of driving through an
+        # artificial 4-partial deviation streak — the test is
+        # isolating the empty-src recovery contract, not re-testing
+        # the matcher's deviation accumulation.
+        pipeline.pmm.state = State(kind="DEVIATED")
+        pipeline._pmm_owns_caption = False
+        pipeline.pmm.cursor = 13
+        self.assertEqual(pipeline.pmm.state.kind, "DEVIATED")
+
+        pmm_handled = await pipeline.drive_commit("")
+        self.assertFalse(
+            pmm_handled,
+            "DEVIATED + empty src MUST fall through (live Gemini "
+            "final broadcasts normally)",
+        )
+        self.assertEqual(
+            pipeline.pmm.state.kind, "IDLE",
+            "DEVIATED MUST reset to IDLE so _from_interim can "
+            "re-engage on the next utterance",
+        )
+        self.assertEqual(
+            pipeline.pmm.cursor, 13,
+            "Cursor MUST NOT advance on empty-src commit",
+        )
+
+    async def test_candidate_resets_to_idle_on_empty_src_commit(self) -> None:
+        from app.sermon_review.progressive_matcher import State
+        senders = _RecordingSenders()
+        pipeline = _make_pipeline_with_segments(senders, DEUT8_SEGMENTS)
+
+        # Mirror parity: CANDIDATE also resets to IDLE on empty-src
+        # commit (same as _on_commit's non-PREVIEW→INITIAL path).
+        pipeline.pmm.state = State(
+            kind="CANDIDATE", seg_id="D005", confirmations=1, lock_score=0.82,
+        )
+        pipeline._pmm_owns_caption = False
+        pipeline.pmm.cursor = 4
+        self.assertEqual(pipeline.pmm.state.kind, "CANDIDATE")
+
+        pmm_handled = await pipeline.drive_commit("")
+        self.assertFalse(pmm_handled)
+        self.assertEqual(pipeline.pmm.state.kind, "IDLE")
+        self.assertEqual(pipeline.pmm.cursor, 4)
+
+    async def test_idle_empty_src_is_noop(self) -> None:
+        senders = _RecordingSenders()
+        pipeline = _make_pipeline_with_segments(senders, DEUT8_SEGMENTS)
+        self.assertEqual(pipeline.pmm.state.kind, "IDLE")
+        pmm_handled = await pipeline.drive_commit("")
+        self.assertFalse(pmm_handled)
+        self.assertEqual(
+            pipeline.pmm.state.kind, "IDLE",
+            "IDLE + empty src stays IDLE (no transition needed)",
+        )
+
+
+class TestPreparedThenOffScriptThenPreparedRecovery(unittest.IsolatedAsyncioTestCase):
+    """End-to-end regression for the sequence observed in the
+    replay: prepared sentences confirm via interim, then DEVIATED
+    (reached via the matcher's own deviation streak after an
+    off-script preview), then empty-src commits (off-script
+    section), then return to manuscript.
+
+    Drives the full pipeline through production callbacks. No
+    manual cursor advancement, no direct PMM state assignment.
+    DEVIATED is reached via drive_interim calls whose scoring
+    behavior is identical to production — time.time is monkey-
+    patched so the dwell gate elapses without a real sleep, but
+    every state transition goes through the real matcher.
+    """
+
+    async def test_prepared_then_deviated_then_prepared_resumes(self) -> None:
+        import time as _time
+        from unittest.mock import patch
+        senders = _RecordingSenders()
+        pipeline = _make_pipeline_with_segments(senders, DEUT8_SEGMENTS)
+        wiring = _ProductionWiring(pipeline, senders)
+        wiring.flush_delay_s = 0.01
+        wiring.grace_delay_s = 0.0
+        callbacks = wiring.build_callbacks()
+
+        # Virtual clock — gemini_pmm.py's drive_interim calls
+        # time.time() to stamp PMMInterimEvent.now_ms, and the
+        # matcher's deviation gate requires `elapsed >= min_dwell_ms`
+        # (1200ms). Patch time.time to advance deterministically
+        # with each simulated event instead of sleeping real time.
+        clock_ms = [1_000_000_000_000]  # start arbitrary
+        def _tick(ms: int = 300) -> float:
+            clock_ms[0] += ms
+            return clock_ms[0] / 1000.0
+        # The matcher reads time via gemini_pmm's `time` import.
+        patcher = patch("app.gemini_pmm.time.time", side_effect=_tick)
+        patcher.start()
+        self.addCleanup(patcher.stop)
+
+        # ── Phase A: two prepared sentences confirm via interim
+        # evidence, driving cursor forward through production code.
+        phase_a = [
+            ("여러분, 추수감사주일이 되면 우리는 자연스럽게", "Brothers and sisters..."),
+            ("무엇이 감사했나 생각해 보면 기다리던",          "What were you thankful for"),
+        ]
+        for i, (korean, english) in enumerate(phase_a):
+            wiring.buffers.source = ""
+            wiring.buffers.source_at_first_output = ""
+            wiring.buffers.has_output = False
+            wiring.buffers.discard_input_until_output = (i > 0)
+            await callbacks.on_content(
+                GeminiServerContent(
+                    input_transcript=korean, output_transcript="",
+                    audio_chunks=(), turn_complete=False, interrupted=False,
+                )
+            )
+            await callbacks.on_content(
+                GeminiServerContent(
+                    input_transcript="", output_transcript=english,
+                    audio_chunks=(), turn_complete=False, interrupted=False,
+                )
+            )
+            await wiring._commit_output("idle")
+
+        reviewed_after_a = len(senders.room_reviewed_finals())
+        self.assertGreaterEqual(reviewed_after_a, 2, "Phase A: 2 prepared broadcasts")
+        cursor_after_a = pipeline.pmm.cursor
+        self.assertGreaterEqual(cursor_after_a, 2)
+
+        # ── Phase B.1: enter PREVIEW on a next-segment candidate via
+        # drive_interim, then feed 4 scoring-below-threshold Korean
+        # partials to make the matcher transition into DEVIATED on
+        # its own. This replays the mechanism log line 310 captured:
+        # `clear_preview reason=pmm_deviation`.
+        # First, get a preview going for the cursor-adjacent seg.
+        adjacent_idx = pipeline.pmm.cursor
+        if adjacent_idx < len(DEUT8_SEGMENTS):
+            adjacent = DEUT8_SEGMENTS[adjacent_idx]
+            # Korean that matches the adjacent segment's prefix —
+            # cursor-bias fast-path fires on 1 partial.
+            # Take first ~5 eojeols of its original.
+            orig = adjacent["original"]
+            adj_prefix = " ".join(orig.split()[:5])
+            await pipeline.drive_interim(adj_prefix)
+        self.assertEqual(
+            pipeline.pmm.state.kind, "PREVIEW",
+            "Precondition for DEVIATED: must reach PREVIEW first",
+        )
+        self.assertTrue(pipeline._pmm_owns_caption)
+
+        # Now feed 4 non-matching Korean partials. Each must:
+        # (a) be new text (drive_interim dedups equal strings).
+        # (b) not be a tail of recent confirmed (so fresh_input logic
+        #     treats them normally).
+        # (c) score low enough on the preview seg that top_score
+        #     falls below score_min=0.78 — i.e., genuinely off-topic.
+        # Also, each tick must advance the clock by >=300ms so that
+        # after 4 partials `elapsed > 1200ms` = min_dwell_ms is met.
+        off_script_partials = [
+            "저 오늘 교회 식당에서",
+            "저 오늘 교회 식당에서 점심을",
+            "저 오늘 교회 식당에서 점심 메뉴를",
+            "저 오늘 교회 식당에서 점심 메뉴 좀 알고 싶어요",
+        ]
+        for pfx in off_script_partials:
+            await pipeline.drive_interim(pfx)
+        self.assertEqual(
+            pipeline.pmm.state.kind, "DEVIATED",
+            "4 sub-threshold partials over >=1200ms MUST have "
+            "moved the matcher to DEVIATED via clear_preview",
+        )
+
+        # ── Phase B.2: multiple empty-src commits arrive while
+        # DEVIATED is stuck. Each MUST let the live broadcast
+        # through AND release the stuck state on the very first
+        # one. Without the fix this loop would leave PMM pinned.
+        empty_commit_count = 5
+        pipeline_was_deviated = True
+        for i in range(empty_commit_count):
+            state_before = pipeline.pmm.state.kind
+            pmm_handled = await pipeline.drive_commit("")
+            self.assertFalse(
+                pmm_handled,
+                f"Empty-src commit #{i} MUST fall through to live "
+                f"broadcast (state_before={state_before})",
+            )
+            if i == 0:
+                # The first empty-src commit on DEVIATED must
+                # already reset — not deferred.
+                self.assertEqual(
+                    pipeline.pmm.state.kind, "IDLE",
+                    "First empty-src commit on DEVIATED MUST "
+                    "reset to IDLE immediately",
+                )
+                pipeline_was_deviated = False
+        self.assertEqual(pipeline.pmm.state.kind, "IDLE")
+        self.assertEqual(
+            pipeline.pmm.cursor, cursor_after_a,
+            "Phase B must NOT advance cursor (no confirms)",
+        )
+
+        # ── Phase C: return to manuscript. drive_interim MUST
+        # produce a show_preview on the next segment reachable in
+        # the forward window. If the fix were absent, state would
+        # still be DEVIATED and _from_interim would no-op here.
+        # Feed the Korean for the cursor-adjacent segment.
+        adjacent_c = DEUT8_SEGMENTS[pipeline.pmm.cursor]
+        adj_prefix_c = " ".join(adjacent_c["original"].split()[:5])
+        previews_before_c = len(senders.room_reviewed_previews())
+        await pipeline.drive_interim(adj_prefix_c)
+        self.assertGreater(
+            len(senders.room_reviewed_previews()), previews_before_c,
+            "Phase C: drive_interim MUST re-engage PMM "
+            "(show_preview fires) — DEVIATED→IDLE reset at the "
+            "first empty-src commit is the enabling step",
+        )
+        self.assertEqual(pipeline.pmm.state.kind, "PREVIEW")
+
+        # And the empty-src justified-evidence confirm path still
+        # works on the fresh preview.
+        cursor_before_confirm = pipeline.pmm.cursor
+        pmm_handled = await pipeline.drive_commit("")
+        self.assertTrue(
+            pmm_handled,
+            "Phase C: empty-src commit on a re-engaged preview "
+            "MUST confirm via interim evidence (same gate as the "
+            "non-DEVIATED path)",
+        )
+        self.assertGreater(
+            pipeline.pmm.cursor, cursor_before_confirm,
+            "Phase C confirm MUST advance cursor",
+        )
+
+
 if __name__ == "__main__":
     unittest.main()
