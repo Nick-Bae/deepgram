@@ -4057,5 +4057,231 @@ class TestPreparedThenOffScriptThenPreparedRecovery(unittest.IsolatedAsyncioTest
         )
 
 
+class TestEarlyPreparedDisplayFromOpeningPhrase(unittest.IsolatedAsyncioTestCase):
+    """Acceptance test for the operator's required UX:
+
+      "As I begin speaking, the app searches the prepared manuscript
+       using the developing Korean transcript. Once it confidently
+       identifies the sentence, it immediately displays the full
+       prepared English sentence. It does not wait for me to finish
+       speaking."
+
+    The working Deepgram+ChatGPT path achieves this via drive_interim
+    calls firing on every STT partial — Deepgram emits many per
+    sentence, so the matcher's 2-confirmation non-adjacent gate is
+    reached quickly. Gemini Live emits far fewer input_transcript
+    updates per sentence, so Gemini sessions override
+    partial_confirm_count=1 and the matcher's existing fast-path
+    extends to non-adjacent one-confirmation on a strong-match
+    opening phrase. Score gates (score_min, score_margin,
+    min_prefix_chars) are unchanged — the match must still be
+    distinctive.
+
+    Acceptance criterion:
+      ONE drive_interim call with a distinctive opening phrase of a
+      non-cursor-adjacent sermon segment MUST produce an immediate
+      broadcast containing the FULL prepared English — before any
+      Gemini English output or sentence completion.
+    """
+
+    async def test_opening_phrase_immediately_broadcasts_full_prepared_english(self) -> None:
+        senders = _RecordingSenders()
+        pipeline = _make_pipeline_with_segments(senders, DEUT8_SEGMENTS)
+        # Cursor is at 0 (cold start). D005 is non-adjacent (index 4,
+        # D001 is cursor-adjacent). The current Gemini config sets
+        # partial_confirm_count=1 — one strong opening phrase must
+        # fire ShowPreview immediately.
+        self.assertEqual(pipeline.pmm.cursor, 0)
+
+        # Measurement point: no English, no commit, no sentence
+        # completion yet. ONLY the opening Korean phrase.
+        await pipeline.drive_interim("이스라엘은 아직 약속의 땅에")
+
+        # The prepared caption MUST already be broadcast — full
+        # reviewed English, not a truncation.
+        previews = senders.room_reviewed_previews()
+        self.assertEqual(
+            len(previews), 1,
+            "Exactly one reviewed preview must have broadcast on the "
+            "opening phrase; got "
+            f"{[(m.get('meta') or {}).get('seg_id') for m in previews]}",
+        )
+        expected_full = next(
+            s["reviewedTranslation"] for s in DEUT8_SEGMENTS if s["segmentId"] == "D005"
+        )
+        self.assertEqual(
+            previews[0].get("text"), expected_full,
+            "Broadcast must contain the COMPLETE prepared English, "
+            "not a prefix or truncation",
+        )
+        self.assertEqual(
+            (previews[0].get("meta") or {}).get("seg_id"), "D005",
+            "Broadcast must identify the matched segment",
+        )
+        self.assertTrue(pipeline._pmm_owns_caption)
+        self.assertEqual(pipeline.pmm.state.kind, "PREVIEW")
+        self.assertEqual(pipeline.pmm.state.seg_id, "D005")
+
+    async def test_remainder_of_korean_does_not_duplicate_prepared_caption(self) -> None:
+        senders = _RecordingSenders()
+        pipeline = _make_pipeline_with_segments(senders, DEUT8_SEGMENTS)
+
+        await pipeline.drive_interim("이스라엘은 아직 약속의 땅에")
+        previews_after_opening = len(senders.room_reviewed_previews())
+        self.assertEqual(previews_after_opening, 1)
+
+        # Supply the remaining Korean for the SAME segment. No new
+        # reviewed preview must fire (same seg → no transition).
+        await pipeline.drive_interim("이스라엘은 아직 약속의 땅에 씨 한 번")
+        await pipeline.drive_interim("이스라엘은 아직 약속의 땅에 씨 한 번 뿌려 보지 못했습니다.")
+        self.assertEqual(
+            len(senders.room_reviewed_previews()), previews_after_opening,
+            "Trailing Korean on the same seg MUST NOT duplicate the "
+            "prepared caption",
+        )
+        self.assertEqual(pipeline.pmm.state.kind, "PREVIEW")
+        self.assertEqual(pipeline.pmm.state.seg_id, "D005")
+
+    async def test_gemini_english_does_not_overwrite_owned_preview(self) -> None:
+        senders = _RecordingSenders()
+        pipeline = _make_pipeline_with_segments(senders, DEUT8_SEGMENTS)
+        wiring = _ProductionWiring(pipeline, senders)
+        wiring.flush_delay_s = 0.01
+        wiring.grace_delay_s = 0.0
+        callbacks = wiring.build_callbacks()
+
+        # Opening-phrase frame.
+        await callbacks.on_content(
+            GeminiServerContent(
+                input_transcript="이스라엘은 아직 약속의 땅에",
+                output_transcript="", audio_chunks=(),
+                turn_complete=False, interrupted=False,
+            )
+        )
+        self.assertTrue(pipeline._pmm_owns_caption)
+        previews_before_english = len(senders.room_reviewed_previews())
+        self.assertEqual(previews_before_english, 1)
+
+        # Now Gemini delivers its own English partials / final. The
+        # preview must NOT be overwritten — should_suppress_partial_
+        # broadcast returns True while _pmm_owns_caption is set.
+        await callbacks.on_content(
+            GeminiServerContent(
+                input_transcript="",
+                output_transcript="Israel is not yet",
+                audio_chunks=(), turn_complete=False, interrupted=False,
+            )
+        )
+        await callbacks.on_content(
+            GeminiServerContent(
+                input_transcript="",
+                output_transcript="Israel is not yet in the promised land.",
+                audio_chunks=(), turn_complete=False, interrupted=False,
+            )
+        )
+        # Empty-src commit — the justified-evidence path should
+        # confirm (interim_src matches D005 strongly) and broadcast
+        # the reviewed final. It MUST NOT broadcast the raw Gemini
+        # English as a separate mode=gemini_live_translate final.
+        await wiring._commit_output("idle")
+
+        raw_gemini_finals = [
+            m for m in senders.room_msgs
+            if (m.get("meta") or {}).get("partial") is False
+            and (m.get("meta") or {}).get("mode") == "gemini_live_translate"
+        ]
+        self.assertEqual(
+            len(raw_gemini_finals), 0,
+            "Raw Gemini final MUST NOT broadcast while PMM owns the "
+            "preview; got "
+            f"{[m.get('text') for m in raw_gemini_finals]}",
+        )
+        reviewed_finals = senders.room_reviewed_finals()
+        self.assertGreaterEqual(
+            len(reviewed_finals), 1,
+            "A reviewed final must broadcast via _on_confirm on the "
+            "empty-src commit",
+        )
+        self.assertEqual(
+            reviewed_finals[0].get("text"),
+            next(
+                s["reviewedTranslation"]
+                for s in DEUT8_SEGMENTS if s["segmentId"] == "D005"
+            ),
+        )
+
+    async def test_several_consecutive_opening_phrases_each_broadcast_full_english(self) -> None:
+        """The opening-phrase path must fire on every sentence of a
+        sequence, not just the first — each confirming utterance
+        advances cursor so the next segment is cursor-adjacent.
+        """
+        senders = _RecordingSenders()
+        pipeline = _make_pipeline_with_segments(senders, DEUT8_SEGMENTS)
+        wiring = _ProductionWiring(pipeline, senders)
+        wiring.flush_delay_s = 0.01
+        wiring.grace_delay_s = 0.0
+        callbacks = wiring.build_callbacks()
+
+        # Each utterance delivers only the opening phrase as Korean
+        # before English — nothing further on the Korean side before
+        # the commit. The full prepared English must still broadcast.
+        utterances = [
+            # (opening Korean phrase, seg, full prepared English)
+            ("이스라엘은 아직 약속의 땅에",       "D005"),
+            ("수확을 거두려면 한참이나 남았지요",   "D006"),
+            ("백성에게 모세는 벌써부터 훗날",      "D007"),
+            ("모세는 첫 수확을 거둔 다음에",       "D008"),
+        ]
+        for i, (korean, _) in enumerate(utterances):
+            wiring.buffers.source = ""
+            wiring.buffers.source_at_first_output = ""
+            wiring.buffers.has_output = False
+            wiring.buffers.discard_input_until_output = (i > 0)
+            # Only the opening Korean phrase — one frame, no further
+            # Korean before English.
+            await callbacks.on_content(
+                GeminiServerContent(
+                    input_transcript=korean, output_transcript="",
+                    audio_chunks=(), turn_complete=False, interrupted=False,
+                )
+            )
+            # Gemini's English partial arrives next, followed by idle
+            # commit.
+            await callbacks.on_content(
+                GeminiServerContent(
+                    input_transcript="",
+                    output_transcript="(gemini live english for this sentence)",
+                    audio_chunks=(), turn_complete=False, interrupted=False,
+                )
+            )
+            await wiring._commit_output("idle")
+
+        # Each utterance must have broadcast a reviewed preview
+        # AND a reviewed final for its segment. Zero raw Gemini
+        # finals must reach the audience.
+        reviewed_previews = senders.room_reviewed_previews()
+        self.assertGreaterEqual(
+            len(reviewed_previews), len(utterances),
+            "Each opening phrase must broadcast a reviewed preview "
+            f"(expected >= {len(utterances)}, got {len(reviewed_previews)})",
+        )
+        reviewed_finals = senders.room_reviewed_finals()
+        self.assertGreaterEqual(
+            len(reviewed_finals), len(utterances),
+            "Each opening phrase must be confirmed with a reviewed "
+            f"final (expected >= {len(utterances)}, got {len(reviewed_finals)})",
+        )
+        raw_gemini_finals = [
+            m for m in senders.room_msgs
+            if (m.get("meta") or {}).get("partial") is False
+            and (m.get("meta") or {}).get("mode") == "gemini_live_translate"
+        ]
+        self.assertEqual(
+            len(raw_gemini_finals), 0,
+            f"Zero raw Gemini finals must reach audience; got "
+            f"{[m.get('text') for m in raw_gemini_finals]}",
+        )
+
+
 if __name__ == "__main__":
     unittest.main()

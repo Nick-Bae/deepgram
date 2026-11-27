@@ -341,10 +341,22 @@ def _from_idle(
     top_seg, top_score = scored[0]
     top_id = str(top_seg.get("segmentId") or "")
 
-    # Cursor-bias fast path: skip CANDIDATE and PREVIEW in one interim
-    # when the top segment is the next-in-sequence one AND config says
-    # cursor-bias needs only one confirmation.
-    if is_adjacent and _effective_partial_confirm_count(config, True) <= 1:
+    # Fast path: IDLE → PREVIEW on the first qualifying interim when
+    # the effective partial_confirm_count is <= 1. _passes_gates has
+    # already enforced score_min and score_margin for the appropriate
+    # path (cursor_bias_score_min for adjacent, score_min otherwise),
+    # so this is strictly a count relaxation, not a score relaxation.
+    #
+    # Historically only the cursor-bias (is_adjacent) path reached
+    # here because DEFAULT_CONFIG has partial_confirm_count=2.
+    # Gemini Live sessions override partial_confirm_count=1 — one
+    # distinctive strong-match partial is their equivalent of
+    # Deepgram's "two cumulative partials" because Gemini emits
+    # fewer input_transcript updates per sentence. The is_adjacent
+    # branch path is unchanged; the non-adjacent extension only
+    # activates when a caller explicitly sets partial_confirm_count
+    # low enough.
+    if _effective_partial_confirm_count(config, is_adjacent) <= 1:
         reviewed_text = _segment_reviewed_text(top_seg)
         return (
             State(
@@ -383,8 +395,9 @@ def _from_candidate(
 
     if top_id != state.seg_id:
         # Different top segment — reset. Fast-path applies to the new
-        # candidate too when it's the cursor-adjacent one.
-        if is_adjacent and effective_count <= 1:
+        # candidate whenever effective_count <= 1 (same count-based
+        # extension as _from_idle's fast-path).
+        if effective_count <= 1:
             reviewed_text = _segment_reviewed_text(top_seg)
             return (
                 State(

@@ -760,13 +760,28 @@ class GeminiPMMPipeline:
     # ---- internals --------------------------------------------------------
 
     def _effective_config(self):
-        """Widen forward search window during cold-start (before the
-        first PREVIEW→COMMIT advances cursor). Widen the BACK search
-        window at all times so the pastor can return to a segment
-        they already spoke after broadcasting other segs in between.
-        Default back=1 only reaches the immediately previous seg;
-        widening to 5 gives practical headroom for returns without
-        losing forward-progress bias.
+        """Gemini-specific matcher config.
+
+        Differences from DEFAULT_CONFIG:
+          - search_window_back=5 (vs default 1) so a pastor returning
+            to an already-spoken segment can be re-matched.
+          - search_window_forward widened to full segments while the
+            cursor is at 0 (cold start can begin anywhere in the
+            sermon).
+          - partial_confirm_count=1 (vs default 2). Rationale: the
+            matcher's non-adjacent gate historically required two
+            cumulative drive_interim calls. Deepgram satisfies that
+            trivially because its STT emits many interim transcripts
+            per sentence (one every ~300ms). Gemini Live's input
+            transcription typically delivers only 1-2 distinct
+            drive_interim calls per short sentence, so the
+            2-confirmation gate structurally blocks early display
+            for the exact UX the operator requested ("display the
+            full prepared English as soon as a distinctive opening
+            phrase identifies the segment"). The score gates
+            (score_min=0.78, score_margin=0.1, min_prefix_chars=8)
+            stay unchanged, so the match still has to be strong and
+            unambiguous on that one partial.
         """
         back = max(5, PMM_CONFIG.search_window_back)
         if self.pmm.cursor == 0:
@@ -776,8 +791,13 @@ class GeminiPMMPipeline:
                     len(self.pmm.segments), PMM_CONFIG.search_window_forward
                 ),
                 search_window_back=back,
+                partial_confirm_count=1,
             )
-        return _dc_replace(PMM_CONFIG, search_window_back=back)
+        return _dc_replace(
+            PMM_CONFIG,
+            search_window_back=back,
+            partial_confirm_count=1,
+        )
 
     async def _dispatch_preview_actions(self, actions: list) -> None:
         """Broadcast ShowPreview / ReplacePreview / ClearPreview to
