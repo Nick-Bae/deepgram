@@ -1159,13 +1159,28 @@ async def _room_sweeper_loop() -> None:
     while True:
         try:
             await asyncio.sleep(max(15, ROOM_SWEEPER_INTERVAL_SEC))
-            candidate_rooms = multichurch_store.stale_live_rooms(
-                idle_seconds=max(60, ROOM_IDLE_TIMEOUT_SEC),
-                max_duration_seconds=max(600, ROOM_MAX_DURATION_SEC),
+            # Offload the synchronous Firestore queries to a worker
+            # thread. The google-api-core retry layer uses blocking
+            # time.sleep for backoff; without run_in_executor those
+            # sleeps run on the asyncio event loop and freeze the
+            # whole server (observed 2026-11-27 when the Firestore
+            # emulator was unreachable). lambdas (not functools.partial)
+            # so the structural assertions in test_startup_safety.py
+            # still see the direct call sites.
+            loop = asyncio.get_running_loop()
+            candidate_rooms = await loop.run_in_executor(
+                None,
+                lambda: multichurch_store.stale_live_rooms(
+                    idle_seconds=max(60, ROOM_IDLE_TIMEOUT_SEC),
+                    max_duration_seconds=max(600, ROOM_MAX_DURATION_SEC),
+                ),
             )
             candidate_rooms.extend(
-                multichurch_store.enforce_live_usage_caps(
-                    tick_seconds=max(60, ROOM_USAGE_TICK_SEC),
+                await loop.run_in_executor(
+                    None,
+                    lambda: multichurch_store.enforce_live_usage_caps(
+                        tick_seconds=max(60, ROOM_USAGE_TICK_SEC),
+                    ),
                 )
             )
             seen_room_keys = {
