@@ -5094,5 +5094,281 @@ class TestOffScriptRecoveryViaEmptySrcCommitWithFreshKorean(unittest.IsolatedAsy
             )
 
 
+class TestEmptySrcContinuationProtectionReusesDeepgramUtilities(unittest.IsolatedAsyncioTestCase):
+    """Operator directive 2026-11-28 (third iteration) — reproducing
+    the exact replay failure in commit c6f480dc. At S006 the pastor
+    said the complete sentence 첫 수확을 거두려면 한참이나 남았지요;
+    Gemini's independent input/output streams cleared the Korean
+    buffer after show_preview, leaving the TAIL "한참이나 남았지요."
+    in `_last_interim_source` at the next empty-src commit.
+
+    `_score_prefix` compares input vs the SAME-eojeol-count PREFIX of
+    the segment, so the tail scored 0.133 and the previous evidence-
+    based release path incorrectly fired, broadcasting a raw Gemini
+    final ("To harvest the first crop, it's still a long way off.")
+    as a competing caption over the reviewed caption that was
+    already on screen.
+
+    Fix: multi-signal continuation check that reuses Deepgram's
+    continuation utilities (`_src_is_tail_of_segment` and
+    `_is_tail_of_recent_confirmed`, both of which apply the same
+    compact + strip_ko_particles normalization with length gates as
+    main.py's [A][skip][continuation] /
+    [A][skip][continuation-particles]).
+
+    HOLD if ANY of:
+      (a) interim_src empty (silence),
+      (b) compact length below CONTINUATION_MIN_CHARS (ambiguous
+          fragment like "땅"),
+      (c) particle-tolerant substring of the preview seg's original
+          (head/middle/tail — any portion),
+      (d) particle-tolerant substring of any recently-confirmed
+          segment's original (late tail of a just-confirmed seg),
+      (e) prev-seg prefix score stays above the floor (noisy prefix
+          continuation, STT 수학/수확).
+
+    RELEASE only when ALL signals fail and interim_src is
+    substantive. Low opening-prefix score is NOT sufficient evidence
+    of deviation on its own.
+    """
+
+    async def test_replay_regression_tail_of_preview_seg_holds(self) -> None:
+        """Exact replay reproduction: show_preview D006 fires on the
+        opening, then the buffer clears and the TAIL
+        "한참이나 남았지요." is what the empty-src commit sees. MUST
+        HOLD (substring of D006 original), MUST NOT release.
+        """
+        senders = _RecordingSenders()
+        pipeline = _make_pipeline_with_segments(senders, DEUT8_SEGMENTS)
+
+        # Opening → PREVIEW D006 (cursor-adjacent after prior confirm
+        # would normally be at 5; here cursor=0 at start, but the
+        # fast-path with partial_confirm_count=1 still fires for a
+        # distinctive opening).
+        # D006 original: "첫 수확을 거두려면 한참이나 남았지요."
+        await pipeline.drive_interim("첫 수확을 거두려면")
+        self.assertTrue(pipeline._pmm_owns_caption)
+        self.assertEqual(pipeline.pmm.state.kind, "PREVIEW")
+        self.assertEqual(pipeline.pmm.state.seg_id, "D006")
+
+        # Buffer-exit clears the Korean snapshot; the TAIL arrives
+        # in a later drive_interim and lands in _last_interim_source.
+        pipeline._last_interim_source = "한참이나 남았지요."
+
+        handled = await pipeline.drive_commit("")
+        self.assertTrue(
+            handled,
+            "Empty-src commit whose interim is the TAIL of the preview "
+            "seg MUST be consumed (continuation protection).",
+        )
+        self.assertTrue(
+            pipeline._pmm_owns_caption,
+            "Ownership MUST persist — the tail belongs to the same "
+            "prepared sentence.",
+        )
+        self.assertEqual(pipeline.pmm.state.kind, "PREVIEW")
+        self.assertEqual(pipeline.pmm.state.seg_id, "D006")
+
+    async def test_opening_then_pause_then_middle_then_pause_then_ending(self) -> None:
+        """User's test 1: opening → pause → middle fragment → pause →
+        ending. Each stage MUST hold the preview; no raw Gemini finals
+        reach the viewer; no cursor double-advance.
+        """
+        senders = _RecordingSenders()
+        pipeline = _make_pipeline_with_segments(senders, DEUT8_SEGMENTS)
+
+        starting_cursor = pipeline.pmm.cursor
+
+        # D008 original (fragments present inside):
+        # "왜 모세는 첫 수확을 거둔 다음에 들려주어도 될 것 같은 말씀을
+        #  땅에 들어가기도 전에 들려주었을까요?"
+        # Distinctive opening — 5 eojeols for a clean non-adjacent
+        # fast-path match on D008.
+        await pipeline.drive_interim("왜 모세는 첫 수확을 거둔")
+        self.assertTrue(pipeline._pmm_owns_caption)
+        self.assertEqual(pipeline.pmm.state.seg_id, "D008")
+
+        # Pause 1 (silent).
+        pipeline._last_interim_source = ""
+        self.assertTrue(await pipeline.drive_commit(""))
+        self.assertTrue(pipeline._pmm_owns_caption, "silent pause holds")
+
+        # Middle fragment — substring-anywhere of D008.
+        pipeline._last_interim_source = "거둔 다음에"
+        self.assertTrue(await pipeline.drive_commit(""))
+        self.assertTrue(
+            pipeline._pmm_owns_caption,
+            "middle fragment substring of D008 MUST hold",
+        )
+
+        # Pause 2 (silent).
+        pipeline._last_interim_source = ""
+        self.assertTrue(await pipeline.drive_commit(""))
+        self.assertTrue(pipeline._pmm_owns_caption)
+
+        # Ending fragment.
+        pipeline._last_interim_source = "들려주었을까요?"
+        self.assertTrue(await pipeline.drive_commit(""))
+        self.assertTrue(
+            pipeline._pmm_owns_caption,
+            "ending fragment substring of D008 MUST hold",
+        )
+
+        # Audience saw ONE reviewed preview, zero raw Gemini finals,
+        # no cursor overshoot.
+        self.assertEqual(len(senders.room_reviewed_previews()), 1)
+        raw_gemini_finals = [
+            m for m in senders.room_msgs
+            if (m.get("meta") or {}).get("partial") is False
+            and (m.get("meta") or {}).get("mode") == "gemini_live_translate"
+        ]
+        self.assertEqual(
+            len(raw_gemini_finals), 0,
+            f"No raw Gemini finals should reach the audience; got "
+            f"{[m.get('text') for m in raw_gemini_finals]}",
+        )
+        self.assertEqual(
+            pipeline.pmm.cursor, starting_cursor,
+            "Cursor MUST NOT advance — nothing was confirmed yet.",
+        )
+
+    async def test_continuation_fragments_after_segment_confirmed(self) -> None:
+        """User's test 2: the SAME continuation fragments after the
+        prepared segment has been confirmed. _recent_confirmed_ko
+        holds the segment's original, so `should_suppress_partial_
+        broadcast` / `should_suppress_gemini_final` tail checks
+        suppress all fragments. No competing broadcasts.
+        """
+        senders = _RecordingSenders()
+        pipeline = _make_pipeline_with_segments(senders, DEUT8_SEGMENTS)
+
+        # Opening → PREVIEW D008.
+        await pipeline.drive_interim("왜 모세는 첫 수확을 거둔")
+        self.assertEqual(pipeline.pmm.state.seg_id, "D008")
+
+        # Confirm via a commit whose src is the full D008 Korean —
+        # whole-sentence similarity 1.0 → ConfirmAndAdvanceCursor.
+        d008_original = next(
+            s["original"] for s in DEUT8_SEGMENTS if s["segmentId"] == "D008"
+        )
+        handled = await pipeline.drive_commit(d008_original)
+        self.assertTrue(handled)
+        self.assertFalse(pipeline._pmm_owns_caption)
+        self.assertGreater(
+            len(pipeline._recent_confirmed_ko), 0,
+            "Confirm MUST populate the backup window.",
+        )
+
+        # Continuation fragments arrive as partials AND finals.
+        for frag in ["거둔 다음에", "땅에 들어가기도", "들려주었을까요?"]:
+            self.assertTrue(
+                pipeline.should_suppress_partial_broadcast(frag),
+                f"Partial with continuation fragment {frag!r} MUST be "
+                "suppressed via _is_tail_of_recent_confirmed.",
+            )
+            self.assertTrue(
+                pipeline.should_suppress_gemini_final(frag),
+                f"Final with continuation fragment {frag!r} MUST be "
+                "suppressed via _is_tail_of_recent_confirmed.",
+            )
+
+    async def test_whitespace_and_transcription_variations_hold(self) -> None:
+        """User's test 3: the actual whitespace / STT variations from
+        the trace:
+          - "첫 수학을 거둔 다음에 ... 말씀을"   (STT noise 수학/수확,
+                                                 ellipsis, partial)
+          - "땅 에 들어가기도"                   (extra space in 땅에)
+          - "전에 들려 주었을까요?"              (extra space in
+                                                 들려주었을까요)
+        All must HOLD; the ambiguous short fragment "땅" must also
+        HOLD (too short to judge).
+        """
+        senders = _RecordingSenders()
+        pipeline = _make_pipeline_with_segments(senders, DEUT8_SEGMENTS)
+
+        await pipeline.drive_interim("왜 모세는 첫 수확을 거둔")
+        self.assertEqual(pipeline.pmm.state.seg_id, "D008")
+
+        # Each variant below must result in HOLD on the empty-src
+        # commit. We bypass drive_interim so we pin exactly what
+        # ends up in _last_interim_source (drive_interim's
+        # _from_preview handling and corrective replacement logic
+        # is covered by other tests).
+        variants = [
+            "첫 수학을 거둔 다음에",     # STT noise 수학/수확 + partial
+            "땅 에 들어가기도",           # extra space
+            "전에 들려 주었을까요?",      # extra space
+            "땅",                        # short ambiguous fragment
+        ]
+        for interim in variants:
+            pipeline._last_interim_source = interim
+            handled = await pipeline.drive_commit("")
+            self.assertTrue(
+                handled,
+                f"Variant {interim!r} MUST be consumed (hold) — it's "
+                "either a substring of D008.original or too short to "
+                "judge as off-script.",
+            )
+            self.assertTrue(
+                pipeline._pmm_owns_caption,
+                f"Variant {interim!r} MUST NOT release caption "
+                "ownership.",
+            )
+            self.assertEqual(
+                pipeline.pmm.state.kind, "PREVIEW",
+                f"PREVIEW state MUST persist through variant {interim!r}.",
+            )
+
+        # No raw Gemini finals broadcast through any of the variants.
+        raw_gemini_finals = [
+            m for m in senders.room_msgs
+            if (m.get("meta") or {}).get("partial") is False
+            and (m.get("meta") or {}).get("mode") == "gemini_live_translate"
+        ]
+        self.assertEqual(
+            len(raw_gemini_finals), 0,
+            f"Zero raw Gemini finals should reach audience through "
+            f"continuation variants; got {[m.get('text') for m in raw_gemini_finals]}",
+        )
+
+    async def test_clear_unrelated_sentence_still_reaches_live_fallback(self) -> None:
+        """User's test 4: a complete clearly unrelated Korean sentence
+        MUST still fall through to live translation. Checks that
+        hardening the continuation protection did not block off-
+        script recovery.
+        """
+        senders = _RecordingSenders()
+        pipeline = _make_pipeline_with_segments(senders, DEUT8_SEGMENTS)
+
+        # Opening → PREVIEW D005.
+        await pipeline.drive_interim("이스라엘은 아직 약속의 땅에")
+        self.assertTrue(pipeline._pmm_owns_caption)
+        self.assertEqual(pipeline.pmm.state.seg_id, "D005")
+
+        # Clear unrelated full sentence lands in interim_source — not
+        # a substring of D005.original, not in recent_confirmed_ko,
+        # prefix score well below 0.5.
+        pipeline._last_interim_source = (
+            "오늘 점심 메뉴는 김치찌개와 된장국이었고 다들 맛있게 먹었습니다."
+        )
+
+        pre_recent_ko_len = len(pipeline._recent_confirmed_ko)
+        handled = await pipeline.drive_commit("")
+        self.assertFalse(
+            handled,
+            "Clear unrelated sentence MUST fall through (pmm_handled=False) "
+            "so main.py broadcasts the raw Gemini final.",
+        )
+        self.assertFalse(
+            pipeline._pmm_owns_caption,
+            "Clear unrelated sentence MUST release caption ownership.",
+        )
+        self.assertEqual(
+            len(pipeline._recent_confirmed_ko), pre_recent_ko_len,
+            "Off-script release MUST NOT record anything in the "
+            "backup window.",
+        )
+
+
 if __name__ == "__main__":
     unittest.main()

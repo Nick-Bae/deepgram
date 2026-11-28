@@ -211,6 +211,34 @@ def _src_is_tail_of_segment(src: str, seg_original: str) -> bool:
     return False
 
 
+def _best_window_similarity(src: str, seg_original: str) -> float:
+    """Highest `_similarity(src, window)` over all eojeol-aligned
+    windows of `seg_original` whose eojeol count equals `src`'s.
+
+    Noise tolerance for mid-sentence/tail continuation: an STT error
+    like 수학 vs 수확 breaks the exact-substring check, but the window
+    at the matching eojeol position still has very high similarity
+    under `_similarity`'s SequenceMatcher fallback. Prefix-anchored
+    `_score_prefix` collapses on mid/tail fragments (prefix of input
+    vs prefix of seg); this scan handles ANY position.
+    """
+    if not src or not seg_original:
+        return 0.0
+    from app.sermon_review.lookup import _similarity as _lookup_similarity
+    src_eojeols = src.split()
+    seg_eojeols = seg_original.split()
+    n = len(src_eojeols)
+    if n == 0 or n > len(seg_eojeols):
+        return 0.0
+    best = 0.0
+    for i in range(0, len(seg_eojeols) - n + 1):
+        window = " ".join(seg_eojeols[i:i + n])
+        score = _lookup_similarity(src, window)
+        if score > best:
+            best = score
+    return best
+
+
 class GeminiPMMPipeline:
     """Per-WS-session PMM pipeline for the Gemini Live Translate route.
 
@@ -632,6 +660,20 @@ class GeminiPMMPipeline:
                 interim_src = (self._last_interim_source or "").strip()
                 confirmed_via_interim = False
                 score_for_diag: Optional[float] = None
+                scored: list = []
+                # Resolve the preview seg's original once for both the
+                # confirm-via-interim and the continuation-check paths.
+                prev_seg_original: str = ""
+                if prev_seg_id:
+                    prev_seg_obj = next(
+                        (s for s in self.pmm.segments
+                         if str(s.get("segmentId") or "") == prev_seg_id),
+                        None,
+                    )
+                    if prev_seg_obj:
+                        prev_seg_original = str(
+                            prev_seg_obj.get("original") or ""
+                        ).strip()
                 if prev_seg_id and interim_src:
                     from app.sermon_review.progressive_matcher import (
                         _cursor_segment_id,
@@ -709,34 +751,127 @@ class GeminiPMMPipeline:
                 #       fall through so main.py broadcasts the raw
                 #       Gemini final.
                 #
-                # We use the matcher's existing per-segment prefix
-                # score (`_score_prefix` via the already-computed
-                # `scored` list), NOT a substring check: substring
-                # failure alone is not proof of off-script, because
-                # STT noise can break exact substrings on a continuing
-                # phrase. The score floor below is well under the
-                # matcher's confirm thresholds (`cursor_bias_score_min
-                # = 0.72`, `score_min = 0.78`); any score at or above
-                # it means the matcher still considers prev_seg a
-                # plausible match for `interim_src`.
+                # Multi-signal continuation check — the matcher's
+                # per-segment prefix score alone is INSUFFICIENT.
+                # `_score_prefix` compares input vs the SAME-eojeol-
+                # count PREFIX of the segment, so a legitimate middle
+                # or tail fragment of the preview seg collapses the
+                # prefix score to near zero even though the pastor is
+                # still speaking the prepared sentence. Replay
+                # 2026-11-28 captured this exact failure: on S006
+                # "첫 수확을 거두려면 한참이나 남았지요.", the pastor's
+                # tail "한참이나 남았지요." landed in `_last_interim_
+                # source` after a boundary-exit buffer clear;
+                # `_score_prefix("한참이나 남았지요.", S006)` scored
+                # 0.133 (prefix-anchored → tail is invisible), the
+                # prior fix released ownership, and a competing raw
+                # Gemini final broadcast ("To harvest the first crop,
+                # it's still a long way off.") over the already-
+                # shown reviewed caption.
+                #
+                # Before releasing, check whether `interim_src`
+                # continues ANY relevant portion of the active preview
+                # seg's Korean OR any recently-confirmed segment's
+                # Korean. Reuses the Deepgram continuation utilities
+                # (`_src_is_tail_of_segment` and
+                # `_is_tail_of_recent_confirmed`), which apply the
+                # same compact + strip_ko_particles normalization with
+                # length gates as main.py's [A][skip][continuation]
+                # (CONTINUATION_MIN_CHARS=4 compact; ≥8 particle).
+                #
+                # HOLD if ANY of the following is true:
+                #   (a) `interim_src` is empty (silence).
+                #   (b) compact length < CONTINUATION_MIN_CHARS — too
+                #       short to judge (keeps 1-2 syllable fragments
+                #       like "땅" from triggering release because they
+                #       fail to match the opening).
+                #   (c) `interim_src` is a particle-tolerant substring
+                #       of the preview seg's original (head, middle,
+                #       tail — any portion).
+                #   (d) `interim_src` is a particle-tolerant substring
+                #       of ANY entry in the recent-confirmed-ko window
+                #       (late tail of a just-confirmed segment).
+                #   (e) prev-seg prefix score stays above
+                #       `_EMPTY_SRC_HOLD_FLOOR` — covers noisy prefix
+                #       continuation that broke exact substring (e.g.
+                #       STT confuses 수학 vs 수확).
+                #
+                # RELEASE only when ALL signals fail and
+                # `interim_src` has enough content to judge.
                 interim_src_present = bool(interim_src)
+                interim_compact_len = (
+                    len(_compact(interim_src)) if interim_src_present else 0
+                )
+                is_short_fragment = (
+                    interim_src_present
+                    and interim_compact_len < CONTINUATION_MIN_CHARS
+                )
+                is_substring_of_prev_seg = (
+                    interim_src_present
+                    and bool(prev_seg_original)
+                    and _src_is_tail_of_segment(interim_src, prev_seg_original)
+                )
+                is_substring_of_recent_confirmed = (
+                    interim_src_present
+                    and self._is_tail_of_recent_confirmed(interim_src)
+                )
                 prev_seg_score: float = 0.0
                 if interim_src_present and scored:
                     for seg, score in scored:
                         if str(seg.get("segmentId") or "") == prev_seg_id:
                             prev_seg_score = score
                             break
-                offscript_release = (
+                is_prefix_score_high = (
                     interim_src_present
-                    and prev_seg_score < _EMPTY_SRC_HOLD_FLOOR
+                    and prev_seg_score >= _EMPTY_SRC_HOLD_FLOOR
                 )
-                if offscript_release:
+                # Sliding eojeol-window similarity vs prev_seg.original —
+                # catches mid-sentence / tail noisy continuation that
+                # breaks the exact-substring check (수학 vs 수확 STT
+                # noise). prev-seg prefix score collapses on tail
+                # content; this scan finds the best-matching window
+                # at any eojeol position. Also probe recently-
+                # confirmed seg originals so a late tail of the
+                # previously-confirmed sentence stays protected.
+                prev_seg_window_score = (
+                    _best_window_similarity(interim_src, prev_seg_original)
+                    if interim_src_present and prev_seg_original
+                    else 0.0
+                )
+                recent_window_score = 0.0
+                if interim_src_present and self._recent_confirmed_ko:
+                    now_ts = time.time()
+                    for ts, ko in self._recent_confirmed_ko:
+                        if now_ts - ts > CONFIRMED_KO_WINDOW_SEC:
+                            continue
+                        s = _best_window_similarity(interim_src, ko)
+                        if s > recent_window_score:
+                            recent_window_score = s
+                is_window_score_high = (
+                    interim_src_present
+                    and (
+                        prev_seg_window_score >= _EMPTY_SRC_HOLD_FLOOR
+                        or recent_window_score >= _EMPTY_SRC_HOLD_FLOOR
+                    )
+                )
+                should_hold = (
+                    not interim_src_present
+                    or is_short_fragment
+                    or is_substring_of_prev_seg
+                    or is_substring_of_recent_confirmed
+                    or is_prefix_score_high
+                    or is_window_score_high
+                )
+                if not should_hold:
                     _diag(
                         "commit_preview_empty_src_offscript_release",
                         seg=prev_seg_id,
                         src_clip=_clip(interim_src),
                         prev_seg_score=prev_seg_score,
+                        prev_seg_window_score=prev_seg_window_score,
+                        recent_window_score=recent_window_score,
                         top_score=score_for_diag,
+                        interim_compact_len=interim_compact_len,
                     )
                     self._pmm_owns_caption = False
                     self._has_fresh_input_since_commit = False
@@ -753,6 +888,10 @@ class GeminiPMMPipeline:
                     src_clip=_clip(interim_src),
                     top_score=score_for_diag,
                     prev_seg_score=prev_seg_score,
+                    is_short_fragment=is_short_fragment,
+                    is_substring_of_prev_seg=is_substring_of_prev_seg,
+                    is_substring_of_recent_confirmed=is_substring_of_recent_confirmed,
+                    is_prefix_score_high=is_prefix_score_high,
                 )
                 self._has_fresh_input_since_commit = False
                 return True
