@@ -905,6 +905,22 @@ def build_handler_callbacks(
         await send_to_producer({"type": "error", "message": message})
 
     async def _on_content(content: GeminiServerContent) -> None:
+        # Session capture: record every provider frame before any
+        # handler logic runs. Logging-only; no-op unless
+        # PMM_GEMINI_CAPTURE_FILE is set.
+        try:
+            from app import pmm_capture as _capture
+            if _capture.is_enabled():
+                _capture.write(
+                    "provider",
+                    input_transcript=content.input_transcript or "",
+                    output_transcript=content.output_transcript or "",
+                    turn_complete=bool(content.turn_complete),
+                    interrupted=bool(content.interrupted),
+                    audio_chunk_count=len(getattr(content, "audio_chunks", ()) or ()),
+                )
+        except Exception:
+            pass
         if content.interrupted:
             buffers.source = ""
             buffers.output = ""

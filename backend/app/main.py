@@ -5166,6 +5166,27 @@ async def ws_stt_gemini_live_translate(websocket: WebSocket):
                     "at": ready_at,
                 }, separators=(",", ":")))
 
+        # Session capture: record the live-translate caption on both
+        # sides. Logging-only; no-op unless PMM_GEMINI_CAPTURE_FILE set.
+        try:
+            from app import pmm_capture as _capture
+            if _capture.is_enabled():
+                for _role in ("host", "room"):
+                    _capture.write(
+                        "outbound",
+                        role=_role,
+                        type="translation",
+                        mode=meta_payload.get("mode"),
+                        kind_meta=None,
+                        partial=meta_payload.get("partial"),
+                        is_final=meta_payload.get("is_final"),
+                        seq=meta_payload.get("seq"),
+                        seg_id=None,
+                        text_clip=(clean or "")[:120],
+                        src_clip=(clean_src or "")[:120],
+                    )
+        except Exception:
+            pass
         await _send_to_producer(live_msg_new)
         await _send_to_producer(live_msg_legacy)
         try:

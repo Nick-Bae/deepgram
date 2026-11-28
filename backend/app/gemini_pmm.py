@@ -119,6 +119,16 @@ _PMM_DIAG_ENABLED: bool = os.getenv("PMM_GEMINI_DIAG") == "1"
 
 
 def _diag(evt: str, **kw: Any) -> None:
+    # Mirror to capture file first (independent of stdout diag flag) so
+    # the JSONL retains the full PMM transition trace for offline replay
+    # even when stdout diag is off. No-op if PMM_GEMINI_CAPTURE_FILE
+    # unset.
+    try:
+        from app import pmm_capture as _capture
+        if _capture.is_enabled():
+            _capture.write("pmm_diag", evt=evt, **kw)
+    except Exception:
+        pass
     if not _PMM_DIAG_ENABLED:
         return
     payload = {"evt": evt, "t_ms": int(time.time() * 1000), **kw}
@@ -277,6 +287,85 @@ class GeminiPMMPipeline:
         self._send_to_producer = send_to_producer
         self._broadcast_to_room = broadcast_to_room
         self._next_seq = next_seq
+        # Capture: wrap senders so every outbound payload is recorded
+        # in JSONL, tagged with role (host|room). Logging-only; the
+        # original callables are called unchanged. No-op when
+        # PMM_GEMINI_CAPTURE_FILE is unset.
+        try:
+            from app import pmm_capture as _capture
+            if _capture.is_enabled():
+                _orig_host = self._send_to_producer
+                _orig_room = self._broadcast_to_room
+
+                async def _wrap_host(payload: dict[str, Any]) -> None:
+                    try:
+                        _capture.write(
+                            "outbound",
+                            role="host",
+                            type=payload.get("type"),
+                            mode=(payload.get("meta") or {}).get("mode"),
+                            kind_meta=(payload.get("meta") or {}).get("kind"),
+                            partial=(payload.get("meta") or {}).get("partial"),
+                            is_final=(payload.get("meta") or {}).get("is_final"),
+                            seq=(payload.get("meta") or {}).get("seq")
+                                or (payload.get("meta") or {}).get("segment_id")
+                                or payload.get("seq"),
+                            seg_id=(payload.get("meta") or {}).get("seg_id"),
+                            text_clip=(payload.get("text") or payload.get("payload") or "")[:120],
+                            src_clip=(
+                                (((payload.get("src") or {}).get("text")) or "")
+                                or ((payload.get("meta") or {}).get("source_text") or "")
+                            )[:120],
+                        )
+                    except Exception:
+                        pass
+                    await _orig_host(payload)
+
+                async def _wrap_room(payload: dict[str, Any]) -> None:
+                    try:
+                        _capture.write(
+                            "outbound",
+                            role="room",
+                            type=payload.get("type"),
+                            mode=(payload.get("meta") or {}).get("mode"),
+                            kind_meta=(payload.get("meta") or {}).get("kind"),
+                            partial=(payload.get("meta") or {}).get("partial"),
+                            is_final=(payload.get("meta") or {}).get("is_final"),
+                            seq=(payload.get("meta") or {}).get("seq")
+                                or (payload.get("meta") or {}).get("segment_id")
+                                or payload.get("seq"),
+                            seg_id=(payload.get("meta") or {}).get("seg_id"),
+                            text_clip=(payload.get("text") or payload.get("payload") or "")[:120],
+                            src_clip=(
+                                (((payload.get("src") or {}).get("text")) or "")
+                                or ((payload.get("meta") or {}).get("source_text") or "")
+                            )[:120],
+                        )
+                    except Exception:
+                        pass
+                    await _orig_room(payload)
+
+                self._send_to_producer = _wrap_host
+                self._broadcast_to_room = _wrap_room
+                # One-shot session_init with the sermon segments so an
+                # offline replay can rebuild the matcher inputs.
+                try:
+                    _capture.write(
+                        "session_init",
+                        org_id=self.org_id,
+                        room_id=self.room_id,
+                        service_key=self.service_key,
+                        church_slug=self.church_slug,
+                        engine_name=self.engine_name,
+                        provider=self.provider,
+                        src_lang_full=self.src_lang_full,
+                        tgt_lang_full=self.tgt_lang_full,
+                        segments=list(getattr(self.pmm, "segments", []) or []),
+                    )
+                except Exception:
+                    pass
+        except Exception:
+            pass
         # seg_id of the most-recent broadcast reviewed final. Used
         # by _on_confirm to detect "same sentence as last caption"
         # and suppress the re-broadcast.
