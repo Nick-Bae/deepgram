@@ -754,13 +754,60 @@ class GeminiPMMPipeline:
         now_ms = int(time.time() * 1000)
         cfg = self._effective_config()
         try:
+            prior_state = self.pmm.state
             new_state, actions = pmm_advance(
-                self.pmm.state,
+                prior_state,
                 PMMInterimEvent(prefix=text, now_ms=now_ms),
                 cursor=self.pmm.cursor,
                 segments=self.pmm.segments,
                 config=cfg,
             )
+            # Deepgram-aligned deviation veto: PMM state transitions
+            # are driven by Korean evidence. Under Gemini Live's
+            # independent input/output streams, a PREVIEW→DEVIATED
+            # transition can fire on noisy input_transcript prefixes
+            # (STT drift on archaic/scripture Korean) while the
+            # pastor is still reading the previewed verse. Mirror the
+            # `drive_commit` multi-signal continuation gate: if the
+            # Korean that just tripped deviation is still a
+            # continuation of the previewed seg (particle-tolerant
+            # substring, eojeol-aligned window similarity, or tail of
+            # a recent-confirmed), hold ownership and reset the
+            # streak so genuine off-script Korean still has to
+            # re-accumulate deviation evidence. Captured in replay
+            # 2026-11-28 S012 Deut 8:2.
+            if (
+                prior_state.kind == "PREVIEW"
+                and new_state.kind == "DEVIATED"
+                and any(isinstance(a, PMMClearPreview) for a in actions)
+                and self._pmm_owns_caption
+            ):
+                preview_seg_id = prior_state.seg_id
+                preview_seg_original = ""
+                if preview_seg_id:
+                    preview_seg_obj = next(
+                        (s for s in self.pmm.segments
+                         if str(s.get("segmentId") or "") == preview_seg_id),
+                        None,
+                    )
+                    if preview_seg_obj:
+                        preview_seg_original = str(
+                            preview_seg_obj.get("original") or ""
+                        ).strip()
+                if preview_seg_original and self._src_looks_like_continuation(
+                    text,
+                    preview_seg_original,
+                    scored=None,
+                    prev_seg_id=preview_seg_id,
+                ):
+                    _diag(
+                        "deviation_vetoed_preview_continuation",
+                        seg=preview_seg_id,
+                        korean_clip=_clip(text),
+                    )
+                    # Keep the previewed state; drop ClearPreview.
+                    self.pmm.state = _dc_replace(prior_state, no_match_streak=0)
+                    return
             self.pmm.state = new_state
             if actions:
                 await self._dispatch_preview_actions(actions)

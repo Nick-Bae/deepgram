@@ -5752,5 +5752,424 @@ class TestPostConfirmShortTailFragmentSuppression(unittest.IsolatedAsyncioTestCa
         )
 
 
+class TestDeviationVetoThroughProductionWiring(unittest.IsolatedAsyncioTestCase):
+    """End-to-end wiring assertions matching the Q1 / Q3 behavioral
+    contract of the S012 deviation-veto fix. Uses `_ProductionWiring`
+    + real `build_handler_callbacks` so every gate decision is
+    delegated to the production pipeline methods, not mocked.
+
+    Q1: with the captured-shape Korean sequence + a competing
+    Gemini English partial + idle final, zero `gemini_live_translate`
+    messages reach host or room while the prepared D012 preview is
+    owned. The D012 preview DOES reach both recipients.
+
+    Q3: in the SAME session instance, a genuinely-off-script
+    sentence (no manuscript overlap) receives live English on
+    both recipients; the next prepared opening then re-engages
+    PMM preview on its segment.
+    """
+
+    async def _enter_d012_preview_owned(self, pipeline):
+        pipeline.pmm.cursor = 11  # D012 index
+        await pipeline.drive_interim("네 하나님 여호와께서")
+        assert pipeline.pmm.state.kind == "PREVIEW"
+        assert pipeline.pmm.state.seg_id == "D012"
+        assert pipeline._pmm_owns_caption
+
+    async def test_q1_patched_code_keeps_preview_emits_zero_live_english(self) -> None:
+        """Q1 assertion: with D012 PREVIEW owned, a stream of
+        competing Gemini output_transcript partials for the
+        paraphrase 'The Lord your God has been with you…' plus an
+        idle turn_complete MUST produce zero gemini_live_translate
+        messages on either host or room. The reviewed D012 caption
+        is the only English the host receives — either as the
+        preview payload up front or as a reviewed_final when
+        drive_commit's substring confirm fires on turn_complete.
+
+        Before this fix, the matcher's deviation_streak in
+        `_from_preview` released ownership mid-stream (log line
+        176 clear_preview reason=pmm_deviation), the gate opened
+        at line 178 partial_allow, and line 182 broadcast a
+        competing gemini_live_translate final seq=4.
+        """
+        from app.gemini_live import GeminiServerContent
+
+        senders = _RecordingSenders()
+        pipeline = _make_pipeline_with_segments(senders, DEUT8_SEGMENTS)
+        wiring = _ProductionWiring(pipeline, senders)
+        callbacks = wiring.build_callbacks()
+
+        # D012 preview owned + pre-aged shown-at to allow deviation
+        # streak to fire on the Korean mid-sentence substrings below.
+        await self._enter_d012_preview_owned(pipeline)
+        import time
+        now_ms = int(time.time() * 1000)
+        pipeline.pmm.state = _dc_replace(
+            pipeline.pmm.state, preview_shown_at_ms=now_ms - 5000
+        )
+
+        # The D012 reviewed preview reached both recipients at
+        # entry — this is what the operator's host-view shows.
+        host_previews = senders.host_reviewed_previews()
+        self.assertEqual(len(host_previews), 1)
+        self.assertIn(
+            "Remember how the Lord your God",
+            host_previews[0].get("text") or "",
+        )
+        self.assertEqual(len(senders.room_reviewed_previews()), 1)
+
+        # Competing Gemini paraphrase arrives via output stream +
+        # the pastor's Korean mid-sentence prefixes arrive via
+        # input_transcript (each a continuation of D012.original).
+        events = [
+            GeminiServerContent(
+                input_transcript="사십 년 동안에 네게 광야 길을",
+                output_transcript="The Lord your God has been with you",
+                audio_chunks=(),
+                turn_complete=False,
+                interrupted=False,
+            ),
+            GeminiServerContent(
+                input_transcript="년 동안에 네게 광야 길을 걷게",
+                output_transcript="The Lord your God has been with you for these",
+                audio_chunks=(),
+                turn_complete=False,
+                interrupted=False,
+            ),
+            GeminiServerContent(
+                input_transcript="네게 광야 길을 걷게 하신 것을",
+                output_transcript="The Lord your God has been with you for these 40 years in th",
+                audio_chunks=(),
+                turn_complete=False,
+                interrupted=False,
+            ),
+            GeminiServerContent(
+                input_transcript="광야 길을 걷게 하신 것을 기억하라",
+                output_transcript="The Lord your God has been with you for these 40 years in th",
+                audio_chunks=(),
+                turn_complete=False,
+                interrupted=False,
+            ),
+            # Idle turn_complete — on the captured session this is
+            # what made seq=4 broadcast as a gemini_live_translate
+            # final under the old code (log line 182).
+            GeminiServerContent(
+                input_transcript="",
+                output_transcript="",
+                audio_chunks=(),
+                turn_complete=True,
+                interrupted=False,
+            ),
+        ]
+        for ev in events:
+            await callbacks.on_content(ev)
+
+        # Yield for any scheduled flush.
+        for _ in range(3):
+            await asyncio.sleep(0)
+
+        # ZERO gemini_live_translate partials or finals on either
+        # recipient. This is the Q1 host-visible contract.
+        host_live_english = [
+            m for m in senders.host_msgs
+            if (m.get("meta") or {}).get("mode") == "gemini_live_translate"
+        ]
+        room_live_english = [
+            m for m in senders.room_msgs
+            if (m.get("meta") or {}).get("mode") == "gemini_live_translate"
+        ]
+        self.assertEqual(
+            host_live_english, [],
+            f"Host must receive zero gemini_live_translate messages — "
+            f"the previewed D012 is the only caption that should show. "
+            f"Got {host_live_english}",
+        )
+        self.assertEqual(
+            room_live_english, [],
+            f"Room must receive zero gemini_live_translate messages. "
+            f"Got {room_live_english}",
+        )
+
+        # No preview_clear payload leaked — the host's caption is
+        # NEVER wiped mid-verse.
+        clear_payloads_host = [
+            m for m in senders.host_msgs
+            if (m.get("meta") or {}).get("kind") == "preview_clear"
+        ]
+        self.assertEqual(
+            clear_payloads_host, [],
+            "No preview_clear payload may reach the host while the "
+            "pastor is still inside the previewed verse.",
+        )
+
+        # The D012 reviewed English did reach the host — as the
+        # preview payload, and (because of the commit-time
+        # substring confirm) also as a reviewed_final.
+        d012_reviewed_english_host = [
+            m for m in senders.host_msgs
+            if (m.get("meta") or {}).get("mode") == "reviewed"
+            and "Remember how the Lord your God" in (m.get("text") or "")
+        ]
+        self.assertGreater(
+            len(d012_reviewed_english_host), 0,
+            "The prepared D012 reviewed English must have reached the "
+            "host (either as preview, reviewed_final, or both).",
+        )
+
+    async def test_q3_same_session_offscript_then_next_prepared_resumes(
+        self,
+    ) -> None:
+        """Q3 assertion: inside ONE pipeline instance, after a
+        prepared preview is confirmed, an unrelated off-script
+        sentence must receive live Gemini English on both
+        recipients, AND the next prepared segment must re-engage
+        PMM preview on its opening phrase. Uses D006 → off-script
+        → D007 since the fixture covers D001-D012 (parallel to
+        the production S006 → off-script → S007 scenario).
+        """
+        from app.gemini_live import GeminiServerContent
+
+        senders = _RecordingSenders()
+        pipeline = _make_pipeline_with_segments(senders, DEUT8_SEGMENTS)
+        wiring = _ProductionWiring(pipeline, senders)
+        callbacks = wiring.build_callbacks()
+
+        # --- Step A: D006 preview + confirm via the full Korean.
+        pipeline.pmm.cursor = 5  # D006 index
+        await pipeline.drive_interim("첫 수확을 거두려면")
+        self.assertEqual(pipeline.pmm.state.kind, "PREVIEW")
+        self.assertEqual(pipeline.pmm.state.seg_id, "D006")
+
+        d006_original = next(
+            s["original"] for s in DEUT8_SEGMENTS if s["segmentId"] == "D006"
+        )
+        handled = await pipeline.drive_commit(d006_original)
+        self.assertTrue(handled, "Full D006 Korean must confirm the preview")
+        self.assertFalse(pipeline._pmm_owns_caption)
+        d006_reviewed_finals = [
+            m for m in senders.host_reviewed_finals()
+            if "first harvest" in (m.get("text") or "").lower()
+        ]
+        self.assertGreater(
+            len(d006_reviewed_finals), 0,
+            "D006 reviewed final must have reached host on confirm",
+        )
+
+        # --- Step B: genuinely off-script — unrelated weather talk.
+        # Clear backup-window so the empty-src continuation guard
+        # does NOT swallow the off-script English.
+        pipeline._recent_confirmed_ko.clear()
+
+        host_live_before = [
+            m for m in senders.host_msgs
+            if (m.get("meta") or {}).get("mode") == "gemini_live_translate"
+        ]
+        offscript_events = [
+            GeminiServerContent(
+                input_transcript="오늘 오후에 아이들과",
+                output_transcript="This afternoon with the kids,",
+                audio_chunks=(),
+                turn_complete=False,
+                interrupted=False,
+            ),
+            GeminiServerContent(
+                input_transcript="오늘 오후에 아이들과 공원에 갈까",
+                output_transcript="This afternoon with the kids, we're thinking of going to the park.",
+                audio_chunks=(),
+                turn_complete=True,
+                interrupted=False,
+            ),
+        ]
+        for ev in offscript_events:
+            await callbacks.on_content(ev)
+        for _ in range(3):
+            await asyncio.sleep(0)
+
+        offscript_host_new = [
+            m for m in senders.host_msgs
+            if (m.get("meta") or {}).get("mode") == "gemini_live_translate"
+            and "park" in (m.get("text") or "").lower()
+            and m not in host_live_before
+        ]
+        offscript_room_new = [
+            m for m in senders.room_msgs
+            if (m.get("meta") or {}).get("mode") == "gemini_live_translate"
+            and "park" in (m.get("text") or "").lower()
+        ]
+        self.assertGreater(
+            len(offscript_host_new), 0,
+            "Off-script English must reach host as live gemini_live_translate",
+        )
+        self.assertGreater(
+            len(offscript_room_new), 0,
+            "Off-script English must reach room as live gemini_live_translate",
+        )
+
+        # --- Step C: next prepared opening (D007) resumes early display.
+        # D007 is at index 6 in DEUT8_SEGMENTS; cursor advanced to 6
+        # after D006 confirm. Its opening Korean is "그런 백성에게 모세는".
+        await pipeline.drive_interim("그런 백성에게 모세는")
+        self.assertEqual(
+            pipeline.pmm.state.kind, "PREVIEW",
+            "Next prepared opening must re-engage PMM preview",
+        )
+        self.assertEqual(pipeline.pmm.state.seg_id, "D007")
+        self.assertTrue(
+            pipeline._pmm_owns_caption,
+            "Ownership must re-engage on the next prepared opening",
+        )
+
+        # The D007 preview reached the host (reviewed/preview mode).
+        d007_previews = [
+            m for m in senders.host_reviewed_previews()
+            if "To such a people" in (m.get("text") or "")
+            or "Moses was already" in (m.get("text") or "")
+        ]
+        self.assertGreater(
+            len(d007_previews), 0,
+            "Host must have received a reviewed preview for D007 on opening",
+        )
+
+
+class TestDeviationVetoHoldsPreviewOnContinuationKorean(unittest.IsolatedAsyncioTestCase):
+    """Operator replay 2026-11-28, Scripture-quotation takeover on
+    Deut 8:2 (D012 analog). Backend-20261128-133714.log evidence:
+
+      line 162: show_preview seg=S012 owns=true
+      lines 164-175: 5× competing Gemini partials suppressed
+      line 176: clear_preview reason=pmm_deviation (state=DEVIATED)
+      line 178: partial_allow (gate opens 286ms after release)
+      line 182: final_broadcast seq=4 gemini_live_translate reviewed=false
+
+    No commit_preview_* for S012 before the clear — the matcher's
+    `_from_preview` deviation_streak path alone fired, releasing
+    ownership and letting the competing English final through.
+
+    The fix adds a Deepgram-aligned veto in `drive_interim`:
+    PREVIEW→DEVIATED transitions with ClearPreview are vetoed when
+    the triggering Korean still looks like a continuation of the
+    previewed seg (shared `_src_looks_like_continuation` gate with
+    `drive_commit`). Mirrors Deepgram's "Korean-only drives state"
+    principle — a prefix-score miss on noisy input_transcript
+    cannot alone release the preview when the recited text is
+    still inside the previewed verse. Genuine off-script Korean
+    still deviates on this path because it fails every
+    continuation signal.
+    """
+
+    async def test_scripture_prefix_substring_holds_d012_preview(self) -> None:
+        """D012 (Deut 8:2) preview owned. Pastor's reading progresses
+        through the mid-sentence portion of the verse Korean. Each
+        drive_interim prefix is a SUBSTRING of D012.original but
+        scores LOW as a prefix-vs-prefix comparison against every
+        search-window seg. Without the veto, deviation_streak would
+        reach 4 and release ownership. With the veto, PREVIEW holds.
+        """
+        senders = _RecordingSenders()
+        pipeline = _make_pipeline_with_segments(senders, DEUT8_SEGMENTS)
+
+        # Prime cursor just before D012 so cursor-bias fast-preview
+        # picks D012 on the opening prefix.
+        pipeline.pmm.cursor = 11  # D012 is index 11 in DEUT8_SEGMENTS
+
+        # Enter PREVIEW via the verse opening.
+        await pipeline.drive_interim("네 하나님 여호와께서")
+        self.assertEqual(pipeline.pmm.state.kind, "PREVIEW")
+        self.assertEqual(pipeline.pmm.state.seg_id, "D012")
+        self.assertTrue(pipeline._pmm_owns_caption)
+
+        # Simulate 5s dwell so deviation_streak + min_dwell_ms both
+        # pass; drive_interim will compute `elapsed` from the state's
+        # preview_shown_at_ms (which `_from_preview` backfills on the
+        # first interim after transition — set it far enough back).
+        import time
+        now_ms = int(time.time() * 1000)
+        pipeline.pmm.state = _dc_replace(
+            pipeline.pmm.state,
+            preview_shown_at_ms=now_ms - 5000,
+        )
+
+        # Mid-sentence substrings of D012.original. Each is a
+        # particle-tolerant substring (continuation evidence) but the
+        # prefix-vs-prefix score against D012 is well below score_min.
+        mid_sentence_prefixes = [
+            "사십 년 동안에 네게 광야 길을",
+            "년 동안에 네게 광야 길을 걷게",
+            "네게 광야 길을 걷게 하신 것을",
+            "광야 길을 걷게 하신 것을 기억하라",
+        ]
+        for text in mid_sentence_prefixes:
+            await pipeline.drive_interim(text)
+
+        # The deviation veto MUST have kept us in PREVIEW on D012.
+        self.assertEqual(
+            pipeline.pmm.state.kind, "PREVIEW",
+            "PMM state must remain PREVIEW after continuation-Korean "
+            "interims that would otherwise trip deviation_streak.",
+        )
+        self.assertEqual(pipeline.pmm.state.seg_id, "D012")
+        self.assertTrue(
+            pipeline._pmm_owns_caption,
+            "_pmm_owns_caption MUST still be True — the backend gate "
+            "depends on this to suppress competing Gemini partials.",
+        )
+
+        # No ClearPreview payload should have been broadcast.
+        host_msgs = senders.host_msgs
+        clear_payloads = [
+            m for m in host_msgs
+            if isinstance(m, dict) and m.get("meta", {}).get("kind") == "preview_clear"
+        ]
+        self.assertEqual(
+            clear_payloads, [],
+            "No preview_clear payload may reach the host while "
+            "Korean is still inside the previewed verse.",
+        )
+
+    async def test_genuinely_offscript_korean_still_deviates(self) -> None:
+        """Regression guard: when the Korean is NOT a continuation of
+        the previewed seg (and not in recent_confirmed_ko), the veto
+        must NOT fire. Deviation_streak still releases the preview so
+        genuinely off-script sentences fall through to live Gemini
+        English. Uses weather talk — zero overlap with any manuscript
+        seg.
+        """
+        senders = _RecordingSenders()
+        pipeline = _make_pipeline_with_segments(senders, DEUT8_SEGMENTS)
+
+        pipeline.pmm.cursor = 11
+        await pipeline.drive_interim("네 하나님 여호와께서")
+        self.assertEqual(pipeline.pmm.state.kind, "PREVIEW")
+        self.assertEqual(pipeline.pmm.state.seg_id, "D012")
+        self.assertTrue(pipeline._pmm_owns_caption)
+
+        import time
+        now_ms = int(time.time() * 1000)
+        pipeline.pmm.state = _dc_replace(
+            pipeline.pmm.state,
+            preview_shown_at_ms=now_ms - 5000,
+        )
+
+        offscript_prefixes = [
+            "내일 날씨가 많이 좋아진다고",
+            "오후에 공원에 산책 가기로",
+            "커피 한 잔 하면서 이야기",
+            "아이들도 데리고 함께 가요",
+        ]
+        for text in offscript_prefixes:
+            await pipeline.drive_interim(text)
+
+        self.assertEqual(
+            pipeline.pmm.state.kind, "DEVIATED",
+            "Genuine off-script Korean MUST still deviate — the veto "
+            "only holds on continuation of the previewed seg.",
+        )
+        self.assertFalse(
+            pipeline._pmm_owns_caption,
+            "Ownership MUST release on genuine off-script so the "
+            "broadcast gate lets live Gemini English through.",
+        )
+
+
 if __name__ == "__main__":
     unittest.main()
