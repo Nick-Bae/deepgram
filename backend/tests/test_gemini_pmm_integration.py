@@ -5370,5 +5370,165 @@ class TestEmptySrcContinuationProtectionReusesDeepgramUtilities(unittest.Isolate
         )
 
 
+class TestNonEmptyCommitSTTNoiseHoldsPreparedCaption(unittest.IsolatedAsyncioTestCase):
+    """Operator directive 2026-11-28 (fourth iteration) — the replay
+    that STILL reproduces prepared-caption replacement. Non-empty
+    source snapshot case this time:
+
+      [FE][WS][in]   seq=1 isFinal=false
+                     out='Their first harvest was still a long way off.'
+                     (reviewed preview on D006)
+      Korean grows:  첫 수학을 거두려면
+                     첫 수학을 거두려면 한참이나
+                     첫 수학을 거두려면 한참이나 남았지요.
+      [FE][WS][in]   seq=1 isFinal=true
+                     out='To reap the first harvest, it takes quite a while.'
+                     reason='idle'
+      [FE][WS][final][ko]  seq=1  src='첫 수학을 거두려면'
+
+    The commit's src ('첫 수학을 거두려면') is non-empty. The prior
+    non-empty branch (86a79eac) used ONLY `_src_is_tail_of_segment`;
+    with STT noise 수학/수확 the exact substring fails and the gate
+    released ownership, so the raw Gemini final broadcast as a
+    competing live caption over the already-shown reviewed caption.
+
+    Fix: unify both the empty-src and non-empty-src PREVIEW branches
+    behind `_src_looks_like_continuation`, which combines substring,
+    recent-confirmed-ko tail, prev-seg prefix score and eojeol-
+    aligned sliding-window similarity. STT noise anywhere in the
+    sentence stays protected.
+    """
+
+    async def test_replay_non_empty_stt_noise_commit_holds(self) -> None:
+        """Exact replay reproduction. drive_commit('첫 수학을 거두려면')
+        on PREVIEW D006 ('첫 수확을 거두려면 …') MUST be consumed —
+        not fall through and broadcast raw Gemini.
+        """
+        senders = _RecordingSenders()
+        pipeline = _make_pipeline_with_segments(senders, DEUT8_SEGMENTS)
+
+        # Opening phrase lands PREVIEW on D006.
+        await pipeline.drive_interim("첫 수학을 거두려면")
+        self.assertTrue(pipeline._pmm_owns_caption)
+        self.assertEqual(pipeline.pmm.state.kind, "PREVIEW")
+        self.assertEqual(pipeline.pmm.state.seg_id, "D006")
+        previews_after_open = len(senders.room_reviewed_previews())
+        self.assertEqual(previews_after_open, 1)
+
+        # The commit arrives with the same STT-noisy opening as src.
+        # In the non-empty branch _on_commit computes
+        # _similarity("첫 수학을 거두려면", D006.original) — below
+        # score_min because 수학/수확 breaks the substring boost.
+        # _on_commit emits RequestLiveTranslation; the preview-shown-
+        # no-confirm branch THEN decides hold vs release via the
+        # multi-signal gate.
+        handled = await pipeline.drive_commit("첫 수학을 거두려면")
+
+        self.assertTrue(
+            handled,
+            "Non-empty commit with STT-noisy opening of the preview "
+            "seg MUST be consumed (continuation) — the multi-signal "
+            "gate's eojeol-window similarity catches 수학/수확.",
+        )
+        self.assertTrue(
+            pipeline._pmm_owns_caption,
+            "Ownership MUST persist so subsequent Gemini partials/"
+            "finals for the remainder stay suppressed.",
+        )
+        raw_gemini_finals = [
+            m for m in senders.room_msgs
+            if (m.get("meta") or {}).get("partial") is False
+            and (m.get("meta") or {}).get("mode") == "gemini_live_translate"
+        ]
+        self.assertEqual(
+            len(raw_gemini_finals), 0,
+            "No raw Gemini final should broadcast as a competing "
+            f"caption; got {[m.get('text') for m in raw_gemini_finals]}",
+        )
+
+    async def test_non_empty_commit_with_noisy_tail_also_protected(self) -> None:
+        """TAIL fragments of the preview seg must be protected from
+        raw broadcast, whether that protection comes through
+        _on_confirm (exact-substring boost in lookup._similarity
+        confirms the seg) OR through the multi-signal continuation
+        gate (noisy tail that broke exact substring but was caught by
+        the sliding-window similarity).
+
+        For both the exact tail (confirmed path) and the noisy tail
+        (held path), NO raw Gemini final should broadcast as a
+        competing caption.
+        """
+        # Exact tail → _similarity boost → confirm → reviewed final
+        # broadcasts (correct behavior; ownership released via
+        # _on_confirm; backup window populated).
+        # Noisy tail → _similarity below score_min → RequestLive →
+        # preview-shown-no-confirm → multi-signal gate (window
+        # similarity ~0.95) → HOLD (ownership preserved).
+        for tail, label in [
+            ("한참이나 남았지요.", "exact"),
+            ("한참이나 남았지오.", "noisy"),  # 지요 → 지오
+        ]:
+            senders = _RecordingSenders()
+            pipeline = _make_pipeline_with_segments(senders, DEUT8_SEGMENTS)
+            await pipeline.drive_interim("첫 수학을 거두려면")
+            self.assertEqual(
+                pipeline.pmm.state.seg_id, "D006",
+                f"[{label}] opening should PREVIEW on D006",
+            )
+
+            handled = await pipeline.drive_commit(tail)
+            self.assertTrue(
+                handled,
+                f"[{label}] non-empty tail commit MUST be consumed "
+                "(confirm or hold); never raw-broadcast.",
+            )
+            raw = [
+                m for m in senders.room_msgs
+                if (m.get("meta") or {}).get("partial") is False
+                and (m.get("meta") or {}).get("mode") == "gemini_live_translate"
+            ]
+            self.assertEqual(
+                len(raw), 0,
+                f"[{label}] zero raw Gemini finals must reach the "
+                f"audience; got {[m.get('text') for m in raw]}",
+            )
+            # The label-specific invariant:
+            if label == "noisy":
+                # Multi-signal gate held — ownership MUST persist.
+                self.assertTrue(
+                    pipeline._pmm_owns_caption,
+                    "[noisy] gate MUST hold ownership — window-"
+                    "similarity caught the 지요/지오 drift.",
+                )
+            # Exact-tail case — either confirmed (ownership released
+            # by _on_confirm, backup window populated) or held via
+            # substring match. Either way raw must not broadcast
+            # (asserted above).
+
+    async def test_non_empty_commit_clear_unrelated_still_falls_through(self) -> None:
+        """Keep the live-fallback path for truly off-script: a
+        complete unrelated Korean sentence as src MUST still release
+        ownership and let the raw Gemini final broadcast.
+        """
+        senders = _RecordingSenders()
+        pipeline = _make_pipeline_with_segments(senders, DEUT8_SEGMENTS)
+
+        await pipeline.drive_interim("이스라엘은 아직 약속의 땅에")
+        self.assertEqual(pipeline.pmm.state.seg_id, "D005")
+
+        offscript = "오늘 점심 메뉴는 김치찌개와 된장국이었고 다들 맛있게 먹었습니다."
+        handled = await pipeline.drive_commit(offscript)
+        self.assertFalse(
+            handled,
+            "Clear unrelated full sentence MUST fall through to live "
+            "translation under the non-empty branch too.",
+        )
+        self.assertFalse(
+            pipeline._pmm_owns_caption,
+            "Ownership MUST release on genuine off-script non-empty "
+            "commit.",
+        )
+
+
 if __name__ == "__main__":
     unittest.main()

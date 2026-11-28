@@ -521,6 +521,74 @@ class GeminiPMMPipeline:
             for ts, _ko in self._recent_confirmed_ko
         )
 
+    def _src_looks_like_continuation(
+        self,
+        src: str,
+        prev_seg_original: str,
+        scored: Optional[list] = None,
+        prev_seg_id: Optional[str] = None,
+        *,
+        now: Optional[float] = None,
+    ) -> bool:
+        """Shared multi-signal continuation gate used by BOTH the
+        empty-src and non-empty-src PREVIEW-no-confirm branches of
+        `drive_commit`. Returns True when `src` is plausibly a
+        continuation of the actively-previewed sentence or any
+        recently-confirmed segment — meaning raw Gemini English for
+        this commit MUST NOT broadcast as a competing caption.
+
+        Each individual signal can fail on legitimate continuation
+        (prefix-anchored score collapses on mid/tail; exact substring
+        breaks on STT noise like 수학 vs 수확; etc.). The gate holds
+        as long as ANY of them succeeds. All use the same
+        whitespace/particle normalization as Deepgram's
+        [A][skip][continuation] / [A][skip][continuation-particles].
+
+          (a) empty — nothing to evaluate; HOLD by default.
+          (b) short fragment (compact < CONTINUATION_MIN_CHARS) —
+              too little information (e.g. "땅").
+          (c) particle-tolerant substring of prev_seg.original —
+              exact continuation head/middle/tail.
+          (d) particle-tolerant substring of any recent-confirmed
+              seg — late tail of a just-confirmed segment.
+          (e) matcher's prev-seg prefix score ≥ _EMPTY_SRC_HOLD_FLOOR
+              (requires precomputed `scored` list + `prev_seg_id`).
+          (f) best eojeol-aligned window similarity vs
+              prev_seg.original OR any recent-confirmed-ko entry
+              ≥ _EMPTY_SRC_HOLD_FLOOR — tolerates STT noise anywhere
+              in the sentence.
+        """
+        src_text = (src or "").strip()
+        if not src_text:
+            return True  # empty → HOLD
+        src_compact_len = len(_compact(src_text))
+        if src_compact_len < CONTINUATION_MIN_CHARS:
+            return True  # short fragment → HOLD
+        if prev_seg_original and _src_is_tail_of_segment(
+            src_text, prev_seg_original
+        ):
+            return True
+        if self._is_tail_of_recent_confirmed(src_text, now=now):
+            return True
+        if scored and prev_seg_id:
+            for seg, score in scored:
+                if str(seg.get("segmentId") or "") == prev_seg_id:
+                    if score >= _EMPTY_SRC_HOLD_FLOOR:
+                        return True
+                    break
+        if prev_seg_original:
+            if _best_window_similarity(
+                src_text, prev_seg_original
+            ) >= _EMPTY_SRC_HOLD_FLOOR:
+                return True
+        now_ts = now if now is not None else time.time()
+        for ts, ko in self._recent_confirmed_ko:
+            if now_ts - ts > CONFIRMED_KO_WINDOW_SEC:
+                continue
+            if _best_window_similarity(src_text, ko) >= _EMPTY_SRC_HOLD_FLOOR:
+                return True
+        return False
+
     def _is_tail_of_recent_confirmed(
         self,
         korean: str,
@@ -751,127 +819,25 @@ class GeminiPMMPipeline:
                 #       fall through so main.py broadcasts the raw
                 #       Gemini final.
                 #
-                # Multi-signal continuation check — the matcher's
-                # per-segment prefix score alone is INSUFFICIENT.
-                # `_score_prefix` compares input vs the SAME-eojeol-
-                # count PREFIX of the segment, so a legitimate middle
-                # or tail fragment of the preview seg collapses the
-                # prefix score to near zero even though the pastor is
-                # still speaking the prepared sentence. Replay
-                # 2026-11-28 captured this exact failure: on S006
-                # "첫 수확을 거두려면 한참이나 남았지요.", the pastor's
-                # tail "한참이나 남았지요." landed in `_last_interim_
-                # source` after a boundary-exit buffer clear;
-                # `_score_prefix("한참이나 남았지요.", S006)` scored
-                # 0.133 (prefix-anchored → tail is invisible), the
-                # prior fix released ownership, and a competing raw
-                # Gemini final broadcast ("To harvest the first crop,
-                # it's still a long way off.") over the already-
-                # shown reviewed caption.
-                #
-                # Before releasing, check whether `interim_src`
-                # continues ANY relevant portion of the active preview
-                # seg's Korean OR any recently-confirmed segment's
-                # Korean. Reuses the Deepgram continuation utilities
-                # (`_src_is_tail_of_segment` and
-                # `_is_tail_of_recent_confirmed`), which apply the
-                # same compact + strip_ko_particles normalization with
-                # length gates as main.py's [A][skip][continuation]
-                # (CONTINUATION_MIN_CHARS=4 compact; ≥8 particle).
-                #
-                # HOLD if ANY of the following is true:
-                #   (a) `interim_src` is empty (silence).
-                #   (b) compact length < CONTINUATION_MIN_CHARS — too
-                #       short to judge (keeps 1-2 syllable fragments
-                #       like "땅" from triggering release because they
-                #       fail to match the opening).
-                #   (c) `interim_src` is a particle-tolerant substring
-                #       of the preview seg's original (head, middle,
-                #       tail — any portion).
-                #   (d) `interim_src` is a particle-tolerant substring
-                #       of ANY entry in the recent-confirmed-ko window
-                #       (late tail of a just-confirmed segment).
-                #   (e) prev-seg prefix score stays above
-                #       `_EMPTY_SRC_HOLD_FLOOR` — covers noisy prefix
-                #       continuation that broke exact substring (e.g.
-                #       STT confuses 수학 vs 수확).
-                #
-                # RELEASE only when ALL signals fail and
-                # `interim_src` has enough content to judge.
-                interim_src_present = bool(interim_src)
-                interim_compact_len = (
-                    len(_compact(interim_src)) if interim_src_present else 0
+                # Multi-signal continuation gate. See
+                # `_src_looks_like_continuation` for the policy — same
+                # gate used by the non-empty branch below for parity
+                # between the two commit paths under Gemini's
+                # independent input/output streams. Release only when
+                # every continuation signal fails on fresh Korean
+                # evidence.
+                is_continuation = self._src_looks_like_continuation(
+                    interim_src,
+                    prev_seg_original,
+                    scored=scored,
+                    prev_seg_id=prev_seg_id,
                 )
-                is_short_fragment = (
-                    interim_src_present
-                    and interim_compact_len < CONTINUATION_MIN_CHARS
-                )
-                is_substring_of_prev_seg = (
-                    interim_src_present
-                    and bool(prev_seg_original)
-                    and _src_is_tail_of_segment(interim_src, prev_seg_original)
-                )
-                is_substring_of_recent_confirmed = (
-                    interim_src_present
-                    and self._is_tail_of_recent_confirmed(interim_src)
-                )
-                prev_seg_score: float = 0.0
-                if interim_src_present and scored:
-                    for seg, score in scored:
-                        if str(seg.get("segmentId") or "") == prev_seg_id:
-                            prev_seg_score = score
-                            break
-                is_prefix_score_high = (
-                    interim_src_present
-                    and prev_seg_score >= _EMPTY_SRC_HOLD_FLOOR
-                )
-                # Sliding eojeol-window similarity vs prev_seg.original —
-                # catches mid-sentence / tail noisy continuation that
-                # breaks the exact-substring check (수학 vs 수확 STT
-                # noise). prev-seg prefix score collapses on tail
-                # content; this scan finds the best-matching window
-                # at any eojeol position. Also probe recently-
-                # confirmed seg originals so a late tail of the
-                # previously-confirmed sentence stays protected.
-                prev_seg_window_score = (
-                    _best_window_similarity(interim_src, prev_seg_original)
-                    if interim_src_present and prev_seg_original
-                    else 0.0
-                )
-                recent_window_score = 0.0
-                if interim_src_present and self._recent_confirmed_ko:
-                    now_ts = time.time()
-                    for ts, ko in self._recent_confirmed_ko:
-                        if now_ts - ts > CONFIRMED_KO_WINDOW_SEC:
-                            continue
-                        s = _best_window_similarity(interim_src, ko)
-                        if s > recent_window_score:
-                            recent_window_score = s
-                is_window_score_high = (
-                    interim_src_present
-                    and (
-                        prev_seg_window_score >= _EMPTY_SRC_HOLD_FLOOR
-                        or recent_window_score >= _EMPTY_SRC_HOLD_FLOOR
-                    )
-                )
-                should_hold = (
-                    not interim_src_present
-                    or is_short_fragment
-                    or is_substring_of_prev_seg
-                    or is_substring_of_recent_confirmed
-                    or is_prefix_score_high
-                    or is_window_score_high
-                )
-                if not should_hold:
+                if not is_continuation:
                     _diag(
                         "commit_preview_empty_src_offscript_release",
                         seg=prev_seg_id,
                         src_clip=_clip(interim_src),
-                        prev_seg_score=prev_seg_score,
-                        prev_seg_window_score=prev_seg_window_score,
-                        recent_window_score=recent_window_score,
                         top_score=score_for_diag,
-                        interim_compact_len=interim_compact_len,
                     )
                     self._pmm_owns_caption = False
                     self._has_fresh_input_since_commit = False
@@ -887,11 +853,6 @@ class GeminiPMMPipeline:
                     seg=prev_seg_id,
                     src_clip=_clip(interim_src),
                     top_score=score_for_diag,
-                    prev_seg_score=prev_seg_score,
-                    is_short_fragment=is_short_fragment,
-                    is_substring_of_prev_seg=is_substring_of_prev_seg,
-                    is_substring_of_recent_confirmed=is_substring_of_recent_confirmed,
-                    is_prefix_score_high=is_prefix_score_high,
                 )
                 self._has_fresh_input_since_commit = False
                 return True
@@ -990,9 +951,22 @@ class GeminiPMMPipeline:
                     str(prev_seg.get("original") or "").strip()
                     if prev_seg else ""
                 )
-                src_is_continuation = (
-                    bool(prev_seg_original)
-                    and _src_is_tail_of_segment(src, prev_seg_original)
+                # Multi-signal continuation gate — a single exact-
+                # substring check is insufficient on STT noise (replay
+                # 2026-11-28: pastor said "첫 수학을 거두려면 한참이나
+                # 남았지요." for S006 original "첫 수확을 거두려면 …";
+                # commit arrived with src="첫 수학을 거두려면" — not a
+                # substring due to 수학/수확 — and the old gate
+                # released ownership so raw Gemini final "To reap the
+                # first harvest, it takes quite a while." broadcast as
+                # a competing caption over the reviewed one).
+                # Reuses the empty-src branch's multi-signal gate for
+                # consistency; see `_src_looks_like_continuation`.
+                src_is_continuation = self._src_looks_like_continuation(
+                    src,
+                    prev_seg_original,
+                    scored=None,  # non-empty branch does not precompute scored
+                    prev_seg_id=prev_seg_id,
                 )
                 _diag(
                     "commit_preview_shown_no_confirm",
