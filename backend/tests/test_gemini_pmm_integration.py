@@ -5530,5 +5530,227 @@ class TestNonEmptyCommitSTTNoiseHoldsPreparedCaption(unittest.IsolatedAsyncioTes
         )
 
 
+class TestPostConfirmShortTailFragmentSuppression(unittest.IsolatedAsyncioTestCase):
+    """Operator directive 2026-11-28 (fifth iteration) — the trace:
+
+      seq 2 finalizes at "…먹게 될 날을 이야기"   (D007 opening-to-mid)
+      Korean delivers:   합니다.                   (D007 trailing particle)
+      seq 3 finalizes afterward with that short tail's English
+
+    After D007 confirms (recent_confirmed_ko holds the full seg
+    original ending "이야기합니다."), Gemini's independent input/
+    output streams can deliver a tiny trailing Korean "합니다." in a
+    later turn whose English then broadcasts via
+    `should_suppress_gemini_final`. The existing
+    `_is_tail_of_recent_confirmed` check had a ≥ 4-char compact
+    length gate (CONTINUATION_MIN_CHARS) that blocks "합니다"
+    (compact length 3), so the gate failed open and the raw Gemini
+    final broadcast as a competing caption.
+
+    The fix widens the backup-window continuation detection with
+    TWO additional signals, sharing the implementation with the
+    commit-path PREVIEW gate:
+
+      - `literal_suffix` — `korean` compact form is a suffix of
+        any recent-confirmed-ko entry's compact form, compact ≥ 3.
+        Catches "합니다", "입니다", etc.
+
+      - `window_similarity` — eojeol-aligned window similarity
+        against any recent-confirmed-ko entry ≥
+        _EMPTY_SRC_HOLD_FLOOR. Catches noisy short tails too.
+
+    Preserves:
+      - Existing length-gated tail substring (unchanged).
+      - Empty-Korean backup-window guard (unchanged).
+      - Intentional-repetition behavior: a 1-2 char interjection
+        like "다" or "요" still falls through (compact < 3 for
+        suffix, below floor for window).
+    """
+
+    async def test_short_trailing_particle_after_confirm_suppressed(self) -> None:
+        """Exact replay: after D007 confirms, drive_commit returns
+        False (PMM did not confirm the subsequent commit) and the
+        handler asks should_suppress_gemini_final('합니다.'). The
+        multi-signal gate MUST suppress (literal_suffix match against
+        D007 original's "…이야기합니다.").
+        """
+        senders = _RecordingSenders()
+        pipeline = _make_pipeline_with_segments(senders, DEUT8_SEGMENTS)
+
+        # Populate recent_confirmed_ko by confirming D007 via a full
+        # commit. D007 original ends "…이야기합니다."
+        d007_original = next(
+            s["original"] for s in DEUT8_SEGMENTS if s["segmentId"] == "D007"
+        )
+        # Must enter PREVIEW on D007 first so confirm fires via
+        # _on_commit's PREVIEW → ConfirmAndAdvanceCursor path.
+        # Use a distinctive D007 opening.
+        await pipeline.drive_interim("그런 백성에게 모세는")
+        self.assertEqual(pipeline.pmm.state.seg_id, "D007")
+        handled = await pipeline.drive_commit(d007_original)
+        self.assertTrue(handled, "full D007 Korean commit must confirm")
+        self.assertFalse(pipeline._pmm_owns_caption)
+        self.assertGreater(
+            len(pipeline._recent_confirmed_ko), 0,
+            "Confirm must populate recent_confirmed_ko",
+        )
+
+        # Short trailing Korean arrives in a separate turn. The
+        # existing ≥4-char compact substring gate fails ("합니다"
+        # compact is 3). The literal_suffix signal catches it.
+        self.assertTrue(
+            pipeline.should_suppress_gemini_final("합니다."),
+            "Short trailing particle '합니다.' — a literal suffix of "
+            "the just-confirmed D007 — MUST be suppressed so the raw "
+            "Gemini final doesn't broadcast as a competing caption.",
+        )
+        # Partial path too.
+        self.assertTrue(
+            pipeline.should_suppress_partial_broadcast("합니다"),
+            "Short trailing particle '합니다' on the partial path "
+            "MUST also be suppressed.",
+        )
+
+    async def test_production_path_no_competing_caption_or_extra_cursor_advance(self) -> None:
+        """Full production path: D007 is broadcast via confirm then
+        Gemini emits a separate short-tail turn ("합니다." Korean +
+        its delayed English). Assert zero competing raw Gemini
+        broadcasts AND no extra cursor advance for the trailing
+        fragment.
+        """
+        senders = _RecordingSenders()
+        pipeline = _make_pipeline_with_segments(senders, DEUT8_SEGMENTS)
+        wiring = _ProductionWiring(pipeline, senders)
+        wiring.flush_delay_s = 0.01
+        wiring.grace_delay_s = 0.0
+        callbacks = wiring.build_callbacks()
+
+        d007_original = next(
+            s["original"] for s in DEUT8_SEGMENTS if s["segmentId"] == "D007"
+        )
+        d007_idx = next(
+            i for i, s in enumerate(DEUT8_SEGMENTS)
+            if s["segmentId"] == "D007"
+        )
+
+        # Opening lands PREVIEW on D007.
+        wiring.buffers.source = ""
+        wiring.buffers.source_at_first_output = ""
+        wiring.buffers.has_output = False
+        wiring.buffers.discard_input_until_output = True
+        await callbacks.on_content(
+            GeminiServerContent(
+                input_transcript="그런 백성에게 모세는",
+                output_transcript="",
+                audio_chunks=(), turn_complete=False, interrupted=False,
+            )
+        )
+        self.assertEqual(pipeline.pmm.state.seg_id, "D007")
+
+        # Build up the English then turn-complete with the full D007
+        # Korean so the commit confirms.
+        await callbacks.on_content(
+            GeminiServerContent(
+                input_transcript=d007_original,
+                output_transcript="To such a people Moses was already speaking of the day they would eat their fill",
+                audio_chunks=(), turn_complete=True, interrupted=False,
+            )
+        )
+        cursor_after_confirm = pipeline.pmm.cursor
+        self.assertEqual(
+            cursor_after_confirm, d007_idx + 1,
+            "Cursor must advance past D007 on confirm.",
+        )
+        reviewed_finals_after_confirm = len(senders.room_reviewed_finals())
+        self.assertGreaterEqual(reviewed_finals_after_confirm, 1)
+
+        # Now the delayed trailing fragment. New turn — buffers reset.
+        wiring.buffers.source = ""
+        wiring.buffers.source_at_first_output = ""
+        wiring.buffers.has_output = False
+        wiring.buffers.discard_input_until_output = True
+        pre_count = len(senders.room_msgs)
+        await callbacks.on_content(
+            GeminiServerContent(
+                input_transcript="합니다.",
+                output_transcript="They are also doing it.",
+                audio_chunks=(), turn_complete=True, interrupted=False,
+            )
+        )
+
+        # No raw Gemini final should have broadcast for the trailing
+        # fragment.
+        new_msgs = senders.room_msgs[pre_count:]
+        raw_gemini_finals = [
+            m for m in new_msgs
+            if (m.get("meta") or {}).get("partial") is False
+            and (m.get("meta") or {}).get("mode") == "gemini_live_translate"
+        ]
+        self.assertEqual(
+            len(raw_gemini_finals), 0,
+            "No raw Gemini final should broadcast for the trailing "
+            f"'합니다.' fragment; got {[m.get('text') for m in raw_gemini_finals]}",
+        )
+        # Cursor must NOT have advanced again.
+        self.assertEqual(
+            pipeline.pmm.cursor, cursor_after_confirm,
+            "Cursor MUST NOT advance for the trailing fragment.",
+        )
+        # No duplicate reviewed finals.
+        self.assertLessEqual(
+            len(senders.room_reviewed_finals()) - reviewed_finals_after_confirm,
+            0,
+            "No extra reviewed final should broadcast for the tail.",
+        )
+
+    async def test_intentional_repetition_very_short_fragment_not_suppressed(self) -> None:
+        """Preserve the "intentional repetition is not suppressed
+        indiscriminately" rule: a 1-2 char interjection like "다" or
+        "네" after a confirm MUST NOT be suppressed. 1-2 chars
+        compact is below the literal_suffix min (3) and far below the
+        window-similarity threshold.
+        """
+        senders = _RecordingSenders()
+        pipeline = _make_pipeline_with_segments(senders, DEUT8_SEGMENTS)
+        # Seed recent_confirmed_ko by confirming D007.
+        d007_original = next(
+            s["original"] for s in DEUT8_SEGMENTS if s["segmentId"] == "D007"
+        )
+        await pipeline.drive_interim("그런 백성에게 모세는")
+        self.assertTrue(await pipeline.drive_commit(d007_original))
+
+        # 1-char and 2-char fragments: all common Korean sentence
+        # particles/endings. MUST NOT be suppressed — treat as
+        # potentially new speech.
+        for short in ["다", "요", "네", "지"]:
+            self.assertFalse(
+                pipeline.should_suppress_gemini_final(short),
+                f"Very short fragment {short!r} MUST NOT be "
+                "suppressed — the literal-suffix gate's 3-char floor "
+                "protects against over-suppression.",
+            )
+
+    async def test_window_similarity_catches_noisy_short_tail(self) -> None:
+        """Noisy short tail (STT turns 합니다 → 함니다): the literal-
+        suffix check fails but the window-similarity check catches it.
+        """
+        senders = _RecordingSenders()
+        pipeline = _make_pipeline_with_segments(senders, DEUT8_SEGMENTS)
+        d007_original = next(
+            s["original"] for s in DEUT8_SEGMENTS if s["segmentId"] == "D007"
+        )
+        await pipeline.drive_interim("그런 백성에게 모세는")
+        self.assertTrue(await pipeline.drive_commit(d007_original))
+
+        # 합 → 함 STT confusion. Literal suffix fails ("함니다" NOT
+        # suffix of "…합니다."), but 1-eojeol window similarity vs
+        # "이야기합니다." SequenceMatcher ratio catches it.
+        self.assertTrue(
+            pipeline.should_suppress_gemini_final("함니다."),
+            "Noisy short tail '함니다.' MUST be suppressed via "
+            "window-similarity signal.",
+        )
+
+
 if __name__ == "__main__":
     unittest.main()

@@ -314,6 +314,68 @@ class GeminiPMMPipeline:
 
     # ---- public helpers the handler calls ----------------------------------
 
+    def _continuation_of_recent_confirmed(
+        self,
+        korean: str,
+        *,
+        now: Optional[float] = None,
+    ) -> Optional[str]:
+        """Shared multi-signal continuation detector used by BOTH
+        suppression gates (`should_suppress_partial_broadcast` /
+        `should_suppress_gemini_final`). Returns a reason string on
+        hit (for diag telemetry), None otherwise.
+
+        Signals fire in order of strictness. Any signal → True.
+
+          (a) `tail_substring` — the existing length-gated particle-
+              tolerant substring check (`_is_tail_of_recent_confirmed`).
+              Mirrors Deepgram main.py `[A][skip][continuation]`
+              (compact ≥ CONTINUATION_MIN_CHARS=4) and
+              `[A][skip][continuation-particles]` (particle-stripped
+              ≥ 8).
+
+          (b) `literal_suffix` — `korean`'s compact form is a literal
+              suffix of any recently-confirmed segment's compact
+              original, compact-length ≥ 3. Catches split-turn
+              trailing fragments like "합니다" (D007 tail
+              "이야기합니다.") that fail the ≥ 4-char substring gate
+              but are unambiguously a particle/ending of the just-
+              confirmed segment. 3 chars is the minimum where the
+              suffix is informative — 1-2 chars ("다", "요") are
+              common sentence endings shared across many segments
+              and would over-suppress.
+
+          (c) `window_similarity` — eojeol-aligned best-window
+              similarity vs any recent entry ≥
+              _EMPTY_SRC_HOLD_FLOOR. Catches noisy continuations
+              (STT errors like 지요/지오) at any eojeol position.
+
+        Same CONFIRMED_KO_WINDOW_SEC time budget as
+        `_is_tail_of_recent_confirmed`.
+        """
+        if not korean:
+            return None
+        if not self.src_lang_full.startswith("ko"):
+            return None
+        if self._is_tail_of_recent_confirmed(korean, now=now):
+            return "tail_substring"
+        if not self._recent_confirmed_ko:
+            return None
+        k_compact = _compact(korean)
+        now_ts = now if now is not None else time.time()
+        if len(k_compact) >= 3:
+            for ts, ko in self._recent_confirmed_ko:
+                if now_ts - ts > CONFIRMED_KO_WINDOW_SEC:
+                    continue
+                if _compact(ko).endswith(k_compact):
+                    return "literal_suffix"
+        for ts, ko in self._recent_confirmed_ko:
+            if now_ts - ts > CONFIRMED_KO_WINDOW_SEC:
+                continue
+            if _best_window_similarity(korean, ko) >= _EMPTY_SRC_HOLD_FLOOR:
+                return "window_similarity"
+        return None
+
     def should_suppress_partial_broadcast(
         self,
         korean: str = "",
@@ -328,11 +390,13 @@ class GeminiPMMPipeline:
           (a) PMM is actively showing a reviewed preview on screen.
 
           (b) The pastor's current Korean buffer (`korean`) is a
-              compact-substring of a recently-confirmed segment's
-              original Korean (within the 6s window). This catches
-              trailing-partial leaks when buffers.source still holds
-              the sentence's remaining Korean. Mirrors Deepgram's
-              [A][skip][continuation].
+              continuation of a recently-confirmed segment under
+              `_continuation_of_recent_confirmed`'s multi-signal
+              check (tail substring, literal suffix, or window
+              similarity). Catches trailing-partial leaks when
+              buffers.source still holds the sentence's remaining
+              Korean AND short split-turn fragments like "합니다"
+              that fail the 4-char substring gate.
 
           (c) EMPTY Korean buffer within the 6s post-confirm window.
               Gemini can deliver output_transcript (English) AFTER
@@ -347,13 +411,23 @@ class GeminiPMMPipeline:
         Genuinely new off-script speech starts a NEW drive_interim
         with non-tail Korean. The caller is expected to call
         drive_interim first on each fresh Korean input; new content
-        that is NOT a compact-substring of any entry in the backup
-        window produces a False return from this gate.
+        that is NOT a continuation of any entry in the backup window
+        produces a False return from this gate.
         """
         if self._pmm_owns_caption:
+            _diag(
+                "suppress_partial_owned_preview",
+                korean_clip=_clip(korean),
+            )
             return True
         if korean:
-            if self._is_tail_of_recent_confirmed(korean, now=now):
+            reason = self._continuation_of_recent_confirmed(korean, now=now)
+            if reason:
+                _diag(
+                    "suppress_partial_continuation",
+                    korean_clip=_clip(korean),
+                    reason=reason,
+                )
                 return True
             # Non-empty Korean that is not a tail — new content.
             return False
@@ -366,6 +440,10 @@ class GeminiPMMPipeline:
         # output_transcript happens to arrive before (or interleaved
         # with) the pastor's new input_transcript.
         if self._in_backup_window(now=now) and not self._has_fresh_input_since_commit:
+            _diag(
+                "suppress_partial_empty_src_backup_window",
+                korean_clip=_clip(korean),
+            )
             return True
         return False
 
@@ -375,23 +453,36 @@ class GeminiPMMPipeline:
         *,
         now: Optional[float] = None,
     ) -> bool:
-        """Drop a Gemini turn_complete final whose Korean is a compact-
-        substring of a recently-confirmed segment's original. Used
-        only when drive_commit returned False (PMM did not confirm).
-        Same mechanism as the partial path via
-        _is_tail_of_recent_confirmed, plus the empty-Korean guard
-        for buffered idle-flush finals that fire after the source
-        buffer was cleared — but only when fresh input hasn't yet
-        landed since the last commit (same preservation rule as
-        the partial path).
+        """Drop a Gemini turn_complete final whose Korean is a
+        continuation of a recently-confirmed segment. Uses the shared
+        multi-signal continuation detector (substring, literal
+        suffix, window similarity), plus the empty-Korean guard for
+        buffered idle-flush finals that fire after the source buffer
+        was cleared.
+
+        The literal-suffix signal is critical for Gemini's independent
+        input/output streams: after D007 confirms on the full sentence
+        "…이야기합니다.", Gemini can then emit a tiny trailing final
+        whose Korean is just "합니다.". The ≥ 4-char substring gate
+        blocks it; literal_suffix (compact ≥ 3) catches it.
         """
-        if korean and self._is_tail_of_recent_confirmed(korean, now=now):
-            return True
+        if korean:
+            reason = self._continuation_of_recent_confirmed(korean, now=now)
+            if reason:
+                _diag(
+                    "suppress_gemini_final_continuation",
+                    korean_clip=_clip(korean),
+                    reason=reason,
+                )
+                return True
         if (
             not korean
             and self._in_backup_window(now=now)
             and not self._has_fresh_input_since_commit
         ):
+            _diag(
+                "suppress_gemini_final_empty_src_backup_window",
+            )
             return True
         return False
 
@@ -1295,9 +1386,7 @@ class GeminiPMMPipeline:
                 orig = str(seg.get("original") or "").strip()
                 if orig:
                     self._recent_confirmed_ko.append((time.time(), orig))
-            print(
-                f"[PMM][gemini][suppress-same-seg] seg={seg_id}"
-            )
+            _diag("suppress_same_seg", seg=seg_id)
             return
 
         # Different seg from last broadcast (first time OR a return
@@ -1378,7 +1467,6 @@ class GeminiPMMPipeline:
         await self._broadcast_to_room(
             {"type": "final_kr", "text": src_ko}
         )
-        print(f"[PMM][gemini][broadcast-reviewed-final] seg={seg_id}")
         _diag(
             "broadcast_reviewed_final",
             seg=seg_id,
