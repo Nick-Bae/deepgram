@@ -166,6 +166,19 @@ def _norm_ws(s: str) -> str:
 CONFIRMED_KO_WINDOW_SEC: float = 6.0
 CONTINUATION_MIN_CHARS: int = 4
 
+# Floor for the empty-src PREVIEW branch's off-script-release path.
+# `_last_interim_source` is scored against the previewed seg's
+# original via the matcher's existing `_score_prefix`. A score at or
+# above this floor means the matcher still considers prev_seg a
+# plausible match (continuation, possibly with transcription noise);
+# a score strictly below means clear deviation — fresh Korean
+# evidence independent of the English source pairing. The matcher's
+# confirm bars are 0.72 (cursor_bias_score_min) and 0.78 (score_min);
+# this floor sits well under both so STT noise on a continuing phrase
+# stays protected while clearly unrelated Korean (which scores near
+# zero against the preview seg's prefix) triggers recovery.
+_EMPTY_SRC_HOLD_FLOOR: float = 0.5
+
 
 def _src_is_tail_of_segment(src: str, seg_original: str) -> bool:
     """Standalone particle-tolerant substring check: is `src` a
@@ -663,32 +676,75 @@ class GeminiPMMPipeline:
                     self._has_fresh_input_since_commit = False
                     self._last_interim_source = ""
                     return True
-                # No justified evidence — but an empty-src commit is
-                # Gemini's English-side idle/turn-complete tick, NOT
-                # proof the pastor moved beyond the previewed segment.
-                # Under Gemini Live's independent input/output streams,
-                # an English-side tick can fire during a brief pause
-                # while the pastor is still speaking the prepared
-                # sentence. Deepgram's protection (main.py:3648-3666
-                # [A][skip][pmm-preview-shown]) never fires on an
-                # English-side tick because Deepgram's commit path is
-                # driven by Korean transcript events only — an
-                # English-side idle has no analogue there. Mirror that
-                # protection here: HOLD the PREVIEW and keep caption
-                # ownership. The pause will either (a) end with more
-                # Korean that confirms the same seg, (b) end with
-                # off-script Korean that _from_preview transitions
-                # out of PREVIEW cleanly, or (c) continue silently —
-                # in which case the reviewed caption stays displayed
-                # and is corrected only when the pastor actually says
-                # something that scores differently. Release-on-pause
-                # was the mechanism that let raw Gemini English
-                # overwrite early-prepared previews during brief
-                # pauses (operator report 2026-11-27, after the
-                # beddfa5f early-display fix). CRITICALLY: still do
-                # NOT record the preview seg's original in
-                # _recent_confirmed_ko (the tentative-preview
-                # directive stands) — ownership alone suppresses
+                # No justified-evidence CONFIRM — but under Gemini
+                # Live's independent input/output streams an English-
+                # side idle/turn-complete tick is not by itself proof
+                # the pastor moved beyond the previewed segment.
+                # Three possible real-world cases to distinguish
+                # before releasing ownership:
+                #
+                #   (a) True silence — `interim_src` is empty. The
+                #       pastor hasn't said anything since the preview
+                #       was shown. HOLD; the reviewed caption stays
+                #       displayed. Mirrors Deepgram's protection
+                #       (main.py:3648 [A][skip][pmm-preview-shown]),
+                #       which never fires on an English-side tick
+                #       because its commit path is driven by Korean
+                #       only.
+                #
+                #   (b) Continuing the SAME sentence (possibly with
+                #       transcription noise that broke exact substring).
+                #       The prev-seg prefix score on `interim_src`
+                #       stays reasonably high — the matcher itself
+                #       still considers this segment a candidate, we
+                #       just missed the margin gate for confirm. HOLD.
+                #
+                #   (c) Clear off-script Korean arrived via a Korean-
+                #       only frame after the pause. `_last_interim_
+                #       source` has been replaced with the off-script
+                #       content; its prev-seg prefix score collapses
+                #       well below the matcher's bar. This is the
+                #       deviation signal Gemini's sparse delivery
+                #       pattern was missing — RELEASE ownership and
+                #       fall through so main.py broadcasts the raw
+                #       Gemini final.
+                #
+                # We use the matcher's existing per-segment prefix
+                # score (`_score_prefix` via the already-computed
+                # `scored` list), NOT a substring check: substring
+                # failure alone is not proof of off-script, because
+                # STT noise can break exact substrings on a continuing
+                # phrase. The score floor below is well under the
+                # matcher's confirm thresholds (`cursor_bias_score_min
+                # = 0.72`, `score_min = 0.78`); any score at or above
+                # it means the matcher still considers prev_seg a
+                # plausible match for `interim_src`.
+                interim_src_present = bool(interim_src)
+                prev_seg_score: float = 0.0
+                if interim_src_present and scored:
+                    for seg, score in scored:
+                        if str(seg.get("segmentId") or "") == prev_seg_id:
+                            prev_seg_score = score
+                            break
+                offscript_release = (
+                    interim_src_present
+                    and prev_seg_score < _EMPTY_SRC_HOLD_FLOOR
+                )
+                if offscript_release:
+                    _diag(
+                        "commit_preview_empty_src_offscript_release",
+                        seg=prev_seg_id,
+                        src_clip=_clip(interim_src),
+                        prev_seg_score=prev_seg_score,
+                        top_score=score_for_diag,
+                    )
+                    self._pmm_owns_caption = False
+                    self._has_fresh_input_since_commit = False
+                    self._last_interim_source = ""
+                    return False
+                # CRITICALLY: still do NOT record the preview seg's
+                # original in _recent_confirmed_ko (the tentative-
+                # preview directive stands) — ownership alone suppresses
                 # partials while PREVIEW is held; it is not a
                 # confirmed match.
                 _diag(
@@ -696,6 +752,7 @@ class GeminiPMMPipeline:
                     seg=prev_seg_id,
                     src_clip=_clip(interim_src),
                     top_score=score_for_diag,
+                    prev_seg_score=prev_seg_score,
                 )
                 self._has_fresh_input_since_commit = False
                 return True

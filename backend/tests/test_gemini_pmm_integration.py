@@ -4913,5 +4913,186 @@ class TestOffScriptRecoveryUnderGeminiSparseDelivery(unittest.IsolatedAsyncioTes
         self.assertTrue(pipeline._pmm_owns_caption)
 
 
+class TestOffScriptRecoveryViaEmptySrcCommitWithFreshKorean(unittest.IsolatedAsyncioTestCase):
+    """Operator directive 2026-11-28 (second iteration): verify
+    recovery for the exact production event order under Gemini Live's
+    independent input/output streams:
+
+      1. Opening Korean triggers a prepared preview.
+      2. An English-side commit occurs during a pause; ownership stays
+         held (pause-hold).
+      3. ONE complete unrelated Korean sentence arrives in a Korean-
+         only frame (updates `_last_interim_source` via drive_interim).
+      4. Its English arrives in later, separate frames (accumulates
+         into the output buffer).
+      5. The English commit has an empty source snapshot (the boundary-
+         exit precheck cleared `source_at_first_output` on the first
+         English-only frame following the Korean-only frame).
+
+    Does the off-script sentence reach live fallback, or does the
+    empty-src HOLD branch suppress it indefinitely?
+
+    Policy: fresh Korean matching evidence is independent from English
+    source pairing. When the empty-src justified-evidence re-check
+    fails AND `_last_interim_source` scores BELOW a conservative floor
+    on the previewed seg's original (independent prefix score, NOT
+    substring), treat that as off-script evidence and fall through.
+    When `interim_src` is empty (true silence) or still scores well
+    on the preview seg (noisy continuation / partial match), HOLD
+    the preview — silence or English idle is not deviation evidence,
+    and substring failure alone (transcription noise) is not proof of
+    off-script.
+    """
+
+    async def test_production_order_offscript_releases_on_empty_src_commit(self) -> None:
+        """Exact 5-step production event order — Korean and English
+        never co-occupy a frame. At step 5 the empty-src commit MUST
+        resolve the fresh off-script Korean evidence (updated via
+        drive_interim at step 3) into a live fallback: pmm_handled
+        False, ownership released, raw Gemini English reaches the
+        audience.
+
+        Uses direct drive_interim + drive_commit to isolate the
+        policy path. Buffer plumbing is identity-equivalent — the
+        same inputs flow through the same gates.
+        """
+        senders = _RecordingSenders()
+        pipeline = _make_pipeline_with_segments(senders, DEUT8_SEGMENTS)
+
+        # Step 1: opening Korean → PREVIEW D005.
+        await pipeline.drive_interim("이스라엘은 아직 약속의 땅에")
+        self.assertTrue(pipeline._pmm_owns_caption)
+        self.assertEqual(pipeline.pmm.state.kind, "PREVIEW")
+        self.assertEqual(pipeline.pmm.state.seg_id, "D005")
+        self.assertEqual(len(senders.room_reviewed_previews()), 1)
+
+        # Step 2: English-side commit during pause. Force the pause-
+        # hold branch by clearing _last_interim_source (simulates the
+        # production edge case where the English-side idle fires in a
+        # frame before the Korean buffer refreshes enough for the
+        # justified-evidence re-score to top prev_seg with margin).
+        pipeline._last_interim_source = ""
+        held = await pipeline.drive_commit("")
+        self.assertTrue(held, "Step 2: empty-src with no interim must be HOLD")
+        self.assertTrue(pipeline._pmm_owns_caption, "ownership held through pause")
+        self.assertEqual(pipeline.pmm.state.kind, "PREVIEW")
+
+        # Step 3: ONE complete unrelated Korean sentence arrives in a
+        # Korean-only frame. drive_interim fires. PMM's deviation
+        # streak is 1 (far below 4 under Gemini's sparse delivery) —
+        # PMM stays in PREVIEW.
+        offscript_korean = (
+            "오늘 점심 메뉴는 김치찌개와 된장국이었고 다들 맛있게 먹었습니다."
+        )
+        await pipeline.drive_interim(offscript_korean)
+        self.assertEqual(
+            pipeline._last_interim_source, offscript_korean,
+            "drive_interim MUST have recorded the fresh off-script Korean",
+        )
+        self.assertEqual(
+            pipeline.pmm.state.kind, "PREVIEW",
+            "deviation_streak=4 is unreachable with ONE interim — PMM "
+            "stays in PREVIEW. The commit-time check is the only path "
+            "to recovery.",
+        )
+
+        # Step 4+5: the English commit arrives with empty source
+        # snapshot (boundary-exit precheck cleared it, as in our
+        # earlier replays). Empty-src PREVIEW branch re-scores
+        # `_last_interim_source` (the off-script Korean from step 3)
+        # against the window. No segment tops with margin on the
+        # off-script content. Fresh Korean matching evidence shows
+        # clear deviation — MUST release and fall through.
+        pre_recent_ko_len = len(pipeline._recent_confirmed_ko)
+        pmm_handled = await pipeline.drive_commit("")
+
+        self.assertFalse(
+            pmm_handled,
+            "Fresh off-script Korean evidence on an empty-src commit "
+            "MUST fall through (pmm_handled=False) so main.py "
+            "broadcasts the raw Gemini final.",
+        )
+        self.assertFalse(
+            pipeline._pmm_owns_caption,
+            "Fresh off-script Korean evidence MUST release caption "
+            "ownership.",
+        )
+        # Backup window MUST NOT absorb the off-script src — it's not
+        # a confirmed segment.
+        self.assertEqual(
+            len(pipeline._recent_confirmed_ko), pre_recent_ko_len,
+            "Off-script release MUST NOT record anything in the "
+            "backup window.",
+        )
+
+    async def test_empty_src_with_silent_pause_still_holds(self) -> None:
+        """Pure silence (empty `_last_interim_source`) during PREVIEW
+        is NOT evidence of deviation — pause-hold still fires.
+        """
+        senders = _RecordingSenders()
+        pipeline = _make_pipeline_with_segments(senders, DEUT8_SEGMENTS)
+
+        await pipeline.drive_interim("이스라엘은 아직 약속의 땅에")
+        self.assertTrue(pipeline._pmm_owns_caption)
+
+        # Clear interim — pure silence from the Korean side.
+        pipeline._last_interim_source = ""
+        handled = await pipeline.drive_commit("")
+        self.assertTrue(handled, "silent pause must be consumed")
+        self.assertTrue(
+            pipeline._pmm_owns_caption,
+            "Silent pause (empty interim) MUST NOT release ownership.",
+        )
+        self.assertEqual(
+            pipeline.pmm.state.kind, "PREVIEW",
+            "PREVIEW persists through silent pause.",
+        )
+
+    async def test_empty_src_with_noisy_continuation_still_holds(self) -> None:
+        """Transcription noise on a continuing phrase can break the
+        exact substring, but the Korean still scores high on the
+        preview seg via `_score_prefix`. Substring failure alone is
+        NOT off-script evidence — the matcher's prefix score IS.
+        """
+        senders = _RecordingSenders()
+        pipeline = _make_pipeline_with_segments(senders, DEUT8_SEGMENTS)
+
+        # Opening → PREVIEW D005.
+        # D005 original: "이스라엘은 아직 약속의 땅에 씨 한 번 뿌려 보지 못했습니다."
+        await pipeline.drive_interim("이스라엘은 아직 약속의 땅에")
+        self.assertTrue(pipeline._pmm_owns_caption)
+        self.assertEqual(pipeline.pmm.state.seg_id, "D005")
+
+        # Noisy continuation — a single-char STT error "약속" → "야속"
+        # breaks the exact-substring check but the prefix score stays
+        # very high (SequenceMatcher ratio ~0.9 for 1 of 10 chars
+        # different).
+        noisy_continuation = "이스라엘은 아직 야속의 땅에"
+        pipeline._last_interim_source = noisy_continuation
+
+        handled = await pipeline.drive_commit("")
+        # Either confirmed via interim (score high enough to pass
+        # both min and margin) OR held under pause-hold. Either way,
+        # ownership must NOT be released via the off-script path.
+        self.assertTrue(
+            handled,
+            "Noisy continuation MUST be consumed (hold or confirm).",
+        )
+        # If confirmed: owns=False but the segment's Korean is in
+        # the backup window, which is the correct continuation-
+        # protected state.
+        # If held: owns=True, no backup-window entry.
+        # Both outcomes are acceptable; what MUST NOT happen is
+        # off-script release with the backup window untouched AND
+        # ownership released.
+        if not pipeline._pmm_owns_caption:
+            self.assertGreater(
+                len(pipeline._recent_confirmed_ko), 0,
+                "If ownership released on noisy continuation it MUST "
+                "be via _on_confirm (backup window populated), not "
+                "via off-script release (would leave window empty).",
+            )
+
+
 if __name__ == "__main__":
     unittest.main()
