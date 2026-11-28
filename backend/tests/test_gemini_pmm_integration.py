@@ -3717,64 +3717,88 @@ class TestSustainedManuscriptProgressionWithEmptySnapshot(unittest.IsolatedAsync
 
 
 class TestOffScriptRecoveryFromEmptySnapshotPreview(unittest.IsolatedAsyncioTestCase):
-    """Point 3: a tentative preview followed by genuinely off-script
-    Korean must recover to live translation.
+    """Genuine off-script speech after a tentative preview must still
+    fall back to live translation — but ONLY once PMM's own state
+    machine has established off-script via `deviation_streak` (not
+    on a single ambiguous Korean fragment).
 
-    Scenario: PMM shows a preview for D005 on a prefix that matches
-    D005 at entry time. Then the pastor goes off-script — the next
-    Korean fragment PMM sees (via drive_interim) does NOT match D005
-    and does NOT match any other segment in the window. At commit
-    time with empty snapshot:
+    Policy (2026-11-28, after the pause-hold fix): a single off-script
+    drive_interim is NOT enough signal to release caption ownership.
+    "A brief pause or an English idle/turn-complete event must not by
+    itself establish that I have moved beyond the prepared sentence."
+    Fresh Korean that might be continuation OR off-script is kept
+    under preview ownership until PMM's `_from_preview` reaches the
+    deviation threshold and emits ClearPreview on its own. Only then
+    does the empty-src commit fall through to raw Gemini broadcast.
 
-      - The justified-evidence check re-scores interim_src against
-        the search window. interim_src != D005 Korean and tops no
-        other seg at score_min → no confirm.
-      - The guard falls through, letting the raw Gemini final
-        broadcast. Live translation reaches the audience.
-      - The unconfirmed preview seg's original is NOT recorded in
-        _recent_confirmed_ko, so subsequent off-script English whose
-        Korean happens to look similar to D005 is NOT suppressed.
-      - State is reset to IDLE and _pmm_owns_caption flipped to
-        False so subsequent partial English broadcasts are not
-        blocked by preview-ownership.
+    Scenario: PMM shows a preview for D005. Four consecutive off-
+    script Korean fragments drive PMM to DEVIATED and emit
+    ClearPreview (releasing ownership). At that point an empty-src
+    commit sees PMM out of PREVIEW and falls through — live
+    translation reaches the audience.
     """
 
     async def test_offscript_korean_after_preview_lets_live_through(self) -> None:
+        from unittest.mock import patch
         senders = _RecordingSenders()
         pipeline = _make_pipeline_with_segments(senders, DEUT8_SEGMENTS)
-        wiring = _ProductionWiring(pipeline, senders)
-        wiring.flush_delay_s = 0.01
-        wiring.grace_delay_s = 0.0
-        callbacks = wiring.build_callbacks()
 
-        # Step 1: Korean partials match D005 (non-adjacent to the
-        # initial cursor=0, so the strict partial_confirm_count=2
-        # path is required). Two interims push PMM into PREVIEW.
+        # Virtual clock — the matcher's deviation gate requires both
+        # `streak >= deviation_streak` (4) AND `elapsed >= min_dwell_ms`
+        # (1200ms). Patch time.time to advance 400ms per call so after
+        # four off-script interims the dwell gate is satisfied.
+        clock_ms = [1_000_000_000_000]
+        def _tick(ms: int = 400) -> float:
+            clock_ms[0] += ms
+            return clock_ms[0] / 1000.0
+        patcher = patch("app.gemini_pmm.time.time", side_effect=_tick)
+        patcher.start()
+        self.addCleanup(patcher.stop)
+
+        # Step 1: Korean partials match D005 → PREVIEW.
         await pipeline.drive_interim("이스라엘은 아직 약속의")
         await pipeline.drive_interim("이스라엘은 아직 약속의 땅에")
         self.assertTrue(pipeline._pmm_owns_caption)
         self.assertEqual(pipeline.pmm.state.kind, "PREVIEW")
         self.assertEqual(pipeline.pmm.state.seg_id, "D005")
 
-        # Step 2: Pastor turns off-script. New Korean that doesn't
-        # match ANY segment in the window well. This updates
-        # _last_interim_source — the empty-src guard re-scores THIS
-        # at commit time.
-        await pipeline.drive_interim(
-            "그러니까 저는 오늘 교회 식당 점심 메뉴가 궁금해요"
-        )
+        # Step 2: Pastor turns off-script. Drive PMM through
+        # `deviation_streak` (=4) consecutive off-script Korean
+        # fragments. Each fragment must be distinct (drive_interim
+        # deduplicates identical repeats via
+        # `text == self._last_interim_source`). With the virtual clock
+        # advancing 400ms per interim, by the fourth fragment
+        # `elapsed > 1200ms = min_dwell_ms` is satisfied.
+        off_script_fragments = [
+            "그러니까 저는 오늘",
+            "그러니까 저는 오늘 교회",
+            "그러니까 저는 오늘 교회 식당",
+            "그러니까 저는 오늘 교회 식당 점심 메뉴가 궁금해요",
+        ]
+        for fragment in off_script_fragments:
+            await pipeline.drive_interim(fragment)
 
-        # Step 3: Empty-src commit. The justified-evidence check uses
-        # the latest _last_interim_source (off-script Korean) and
-        # finds no segment that passes gates. Returns False so
-        # main.py broadcasts the Gemini final.
+        # Step 3: Empty-src commit. By the time we get here PMM should
+        # have emitted ClearPreview (ownership False, state out of
+        # PREVIEW). drive_commit's PREVIEW branch is skipped and the
+        # non-PREVIEW branch falls through.
+        self.assertFalse(
+            pipeline._pmm_owns_caption,
+            "After deviation_streak off-script fragments with dwell "
+            "elapsed, PMM MUST emit ClearPreview and release ownership",
+        )
+        self.assertNotEqual(
+            pipeline.pmm.state.kind, "PREVIEW",
+            "After deviation_streak off-script fragments, PMM MUST "
+            "transition out of PREVIEW",
+        )
         pre_recent_ko = list(pipeline._recent_confirmed_ko)
         pmm_handled = await pipeline.drive_commit("")
         self.assertFalse(
             pmm_handled,
-            "Off-script interim MUST fall through (no justified "
-            "source-matching evidence) so live translation reaches "
-            "the audience",
+            "After PMM has cleared the preview, the empty-src commit "
+            "MUST fall through so live translation reaches the "
+            "audience",
         )
 
         # Cursor MUST NOT advance (no confirmed match).
@@ -3792,15 +3816,6 @@ class TestOffScriptRecoveryFromEmptySnapshotPreview(unittest.IsolatedAsyncioTest
             "Unconfirmed preview MUST NOT record preview seg's "
             "original in the backup window",
         )
-
-        # PMM ownership released so subsequent English partials are
-        # not blocked by _pmm_owns_caption.
-        self.assertFalse(
-            pipeline._pmm_owns_caption,
-            "_pmm_owns_caption MUST be released on no-evidence "
-            "fallback so live English partials can broadcast",
-        )
-        self.assertEqual(pipeline.pmm.state.kind, "IDLE")
 
 
 class TestDeviatedStateRecoversOnEmptySrcCommit(unittest.IsolatedAsyncioTestCase):
@@ -4281,6 +4296,621 @@ class TestEarlyPreparedDisplayFromOpeningPhrase(unittest.IsolatedAsyncioTestCase
             f"Zero raw Gemini finals must reach audience; got "
             f"{[m.get('text') for m in raw_gemini_finals]}",
         )
+
+
+class TestPauseDuringPreparedSentenceDoesNotRelease(unittest.IsolatedAsyncioTestCase):
+    """Operator directive 2026-11-28 after the beddfa5f early-display
+    fix: when a prepared sentence appears early and the pastor pauses
+    briefly while still speaking it, Gemini's independent English-side
+    idle / turn-complete event must NOT by itself establish that the
+    pastor has moved beyond the prepared sentence. Fresh Korean that
+    continues the same sentence is not a new segment.
+
+    Reference: the Deepgram+ChatGPT path (main.py commit_now) never
+    sees an English-side idle commit — its single Korean transcript
+    stream drives commits only on real Korean text. The three Deepgram
+    guards `[A][skip][pmm-preview-shown]`, `[A][skip][continuation]`,
+    `[A][skip][continuation-particles]` plus `recent_confirmed_ko`
+    together guarantee that English translation never overwrites a
+    prepared caption while remainder Korean is still arriving.
+
+    The Gemini equivalent has TWO stages that must be protected:
+
+      Stage 1 (PREVIEW owned): Caption ownership is held across empty-
+        src idle commits that lack justified-evidence confirm. The
+        Korean transcript stream may still deliver the remainder;
+        releasing on pause would expose the caption to Gemini's raw
+        English for the next output frame. Mirror of Deepgram's
+        protection: commit_now simply doesn't fire on English-side
+        idle, so ownership persists.
+
+      Stage 2 (CONFIRMED, remainder still arriving): After PMM has
+        confirmed via interim (justified evidence) or via a non-empty
+        commit, caption ownership is released. The recent_confirmed_ko
+        backup window (_is_tail_of_recent_confirmed) is the second
+        line of defense — remainder Korean on the same segment is
+        suppressed via the substring + particle-tolerant tail check,
+        and empty-Korean Gemini finals are suppressed by the backup-
+        window gate as long as no fresh (non-tail) input has arrived.
+
+    Must not undo beddfa5f's early-display fix, must not build another
+    matcher, must not solve by increasing timeouts. The fix is a
+    policy change in drive_commit's empty-src PREVIEW no-evidence
+    branch: HOLD instead of RELEASE.
+    """
+
+    # ---- Stage 1: PREVIEW state --------------------------------------------
+
+    async def test_pause_during_preview_holds_ownership_on_no_evidence(self) -> None:
+        """Direct test of drive_commit's empty-src PREVIEW branch under
+        the worst case: justified-evidence re-scoring fails (simulated
+        by clearing `_last_interim_source`). Ownership and PREVIEW
+        state MUST persist — the pastor may still be mid-sentence.
+        """
+        senders = _RecordingSenders()
+        pipeline = _make_pipeline_with_segments(senders, DEUT8_SEGMENTS)
+
+        await pipeline.drive_interim("이스라엘은 아직 약속의 땅에")
+        self.assertTrue(pipeline._pmm_owns_caption)
+        self.assertEqual(pipeline.pmm.state.kind, "PREVIEW")
+        self.assertEqual(pipeline.pmm.state.seg_id, "D005")
+        self.assertEqual(len(senders.room_reviewed_previews()), 1)
+
+        # Force the no-evidence path at commit time. In production this
+        # can happen when an English-side idle fires in a frame before
+        # the Korean input_transcript buffer has populated enough for
+        # the justified-evidence re-score to top prev_seg with margin.
+        pipeline._last_interim_source = ""
+
+        pmm_handled = await pipeline.drive_commit("")
+
+        self.assertTrue(
+            pmm_handled,
+            "Empty-src commit during PREVIEW with no justified "
+            "evidence MUST be consumed (not fall through to raw "
+            "Gemini final broadcast).",
+        )
+        self.assertTrue(
+            pipeline._pmm_owns_caption,
+            "Pause MUST NOT release caption ownership — the pastor "
+            "may still be speaking the prepared sentence.",
+        )
+        self.assertEqual(
+            pipeline.pmm.state.kind, "PREVIEW",
+            "PREVIEW state MUST persist across an empty-src pause "
+            "commit — Gemini's English-side idle tick alone is not "
+            "evidence that the pastor moved on.",
+        )
+        self.assertEqual(
+            pipeline.pmm.state.seg_id, "D005",
+            "Preview seg MUST remain the same across a pause.",
+        )
+        self.assertEqual(
+            pipeline.pmm.cursor, 0,
+            "Cursor MUST NOT advance — nothing was confirmed.",
+        )
+        self.assertEqual(
+            len(senders.room_reviewed_finals()), 0,
+            "No reviewed final should broadcast on a pure pause "
+            "(pastor hasn't yet finished the sentence).",
+        )
+
+    async def test_pause_hold_keeps_raw_gemini_partials_and_finals_suppressed(self) -> None:
+        """After a pause-hold, the subsequent Gemini English partials
+        and the final MUST still be suppressed — ownership blocks
+        partials, and should_suppress_gemini_final('') / tail checks
+        catch the final.
+        """
+        senders = _RecordingSenders()
+        pipeline = _make_pipeline_with_segments(senders, DEUT8_SEGMENTS)
+        wiring = _ProductionWiring(pipeline, senders)
+        wiring.flush_delay_s = 0.01
+        wiring.grace_delay_s = 0.0
+        callbacks = wiring.build_callbacks()
+
+        # Opening phrase → PREVIEW D005, reviewed broadcast.
+        await callbacks.on_content(
+            GeminiServerContent(
+                input_transcript="이스라엘은 아직 약속의 땅에",
+                output_transcript="",
+                audio_chunks=(), turn_complete=False, interrupted=False,
+            )
+        )
+        self.assertTrue(pipeline._pmm_owns_caption)
+        previews_after_opening = len(senders.room_reviewed_previews())
+        self.assertEqual(previews_after_opening, 1)
+
+        # Force no-evidence pause path.
+        pipeline._last_interim_source = ""
+        await pipeline.drive_commit("")
+        self.assertTrue(pipeline._pmm_owns_caption, "pause must hold")
+
+        # Gemini now delivers partial English (while pastor pauses the
+        # audio). Ownership MUST suppress it.
+        self.assertTrue(
+            pipeline.should_suppress_partial_broadcast(""),
+            "Empty-src partial must be suppressed while PMM owns preview",
+        )
+        self.assertTrue(
+            pipeline.should_suppress_partial_broadcast(
+                "이스라엘은 아직 약속의 땅에"
+            ),
+            "Opening-phrase partial must be suppressed while PMM owns "
+            "preview",
+        )
+
+        # And a Gemini turn-complete final for the opening content
+        # MUST be suppressed through _broadcast_translation. We go
+        # through callbacks.on_content with turn_complete=True to
+        # exercise the real production path end-to-end.
+        await callbacks.on_content(
+            GeminiServerContent(
+                input_transcript="",
+                output_transcript="Israel is not yet in the promised land.",
+                audio_chunks=(), turn_complete=True, interrupted=False,
+            )
+        )
+
+        raw_gemini_finals = [
+            m for m in senders.room_msgs
+            if (m.get("meta") or {}).get("partial") is False
+            and (m.get("meta") or {}).get("mode") == "gemini_live_translate"
+        ]
+        self.assertEqual(
+            len(raw_gemini_finals), 0,
+            "Raw Gemini final MUST NOT broadcast after a pause while "
+            "PMM owns the preview; got "
+            f"{[m.get('text') for m in raw_gemini_finals]}",
+        )
+        # The reviewed caption remains the ONLY broadcast caption.
+        self.assertEqual(
+            len(senders.room_reviewed_previews()), previews_after_opening,
+            "No duplicate reviewed previews should fire.",
+        )
+
+    # ---- Stage 2: already-CONFIRMED state ----------------------------------
+
+    async def test_pause_after_confirm_keeps_remainder_korean_protected(self) -> None:
+        """After PMM confirms (via non-empty commit or justified
+        interim), ownership is released but recent_confirmed_ko
+        holds the segment's original. Remainder Korean on the same
+        seg MUST be suppressed via _is_tail_of_recent_confirmed,
+        and empty-Korean Gemini finals within the backup window
+        MUST be suppressed while no fresh (non-tail) input has
+        arrived.
+        """
+        senders = _RecordingSenders()
+        pipeline = _make_pipeline_with_segments(senders, DEUT8_SEGMENTS)
+
+        await pipeline.drive_interim("이스라엘은 아직 약속의 땅에")
+        self.assertTrue(pipeline._pmm_owns_caption)
+        self.assertEqual(pipeline.pmm.state.seg_id, "D005")
+
+        # Non-empty commit with the opening Korean (`_last_interim_
+        # source` intact) confirms D005.
+        pmm_handled = await pipeline.drive_commit("이스라엘은 아직 약속의 땅에")
+        self.assertTrue(pmm_handled)
+        self.assertFalse(
+            pipeline._pmm_owns_caption,
+            "Ownership released after confirm (normal policy).",
+        )
+        self.assertGreater(
+            len(pipeline._recent_confirmed_ko), 0,
+            "Confirm MUST record seg original in backup window.",
+        )
+
+        # Remainder Korean for the SAME seg — MUST be suppressed via
+        # the tail check.
+        remainder = "이스라엘은 아직 약속의 땅에 씨 한 번 뿌려 보지 못했습니다."
+        self.assertTrue(
+            pipeline.should_suppress_partial_broadcast(remainder),
+            "Partial with remainder Korean MUST be suppressed by "
+            "tail-of-recent-confirmed check.",
+        )
+        self.assertTrue(
+            pipeline.should_suppress_gemini_final(remainder),
+            "Final with remainder Korean MUST be suppressed by "
+            "tail-of-recent-confirmed check.",
+        )
+
+        # Empty-Korean Gemini final within backup window — suppressed
+        # as long as no fresh (non-tail) input has arrived.
+        self.assertTrue(
+            pipeline.should_suppress_gemini_final(""),
+            "Empty-Korean final within post-confirm backup window "
+            "MUST be suppressed while no fresh input has fired.",
+        )
+
+    async def test_production_path_pause_then_remainder_one_caption(self) -> None:
+        """Full production path end-to-end: opening Korean → reviewed
+        preview, pause (empty-src idle commit via the real boundary-
+        exit precheck), remainder Korean + delayed Gemini English.
+        Assert exactly one reviewed caption visible, zero raw Gemini
+        captions, no cursor double-advance.
+        """
+        senders = _RecordingSenders()
+        pipeline = _make_pipeline_with_segments(senders, DEUT8_SEGMENTS)
+        wiring = _ProductionWiring(pipeline, senders)
+        wiring.flush_delay_s = 0.01
+        wiring.grace_delay_s = 0.0
+        callbacks = wiring.build_callbacks()
+
+        # Mirror the replay harness: fresh-utterance buffer state so
+        # the boundary-exit precheck fires and clears the snapshot
+        # on the first English-only frame.
+        wiring.buffers.source = ""
+        wiring.buffers.source_at_first_output = ""
+        wiring.buffers.has_output = False
+        wiring.buffers.discard_input_until_output = True
+
+        starting_cursor = pipeline.pmm.cursor
+
+        # 1) Opening Korean → PREVIEW broadcast.
+        await callbacks.on_content(
+            GeminiServerContent(
+                input_transcript="이스라엘은 아직 약속의 땅에",
+                output_transcript="",
+                audio_chunks=(), turn_complete=False, interrupted=False,
+            )
+        )
+        self.assertEqual(len(senders.room_reviewed_previews()), 1)
+        self.assertTrue(pipeline._pmm_owns_caption)
+
+        # 2) Gemini partial English — boundary-exit precheck fires on
+        # the first English-only frame and clears
+        # `source_at_first_output`, mirroring production. Ownership
+        # suppresses this partial broadcast.
+        await callbacks.on_content(
+            GeminiServerContent(
+                input_transcript="",
+                output_transcript="Israel is not yet",
+                audio_chunks=(), turn_complete=False, interrupted=False,
+            )
+        )
+        self.assertEqual(
+            wiring.buffers.source_at_first_output, "",
+            "Boundary-exit precheck MUST clear the snapshot — this is "
+            "the exact empty-src condition we are protecting.",
+        )
+
+        # 3) Pause: idle commit with empty src under the no-evidence
+        # branch. Force no-evidence by clearing _last_interim_source
+        # (worst case — simulates production conditions where the
+        # justified-evidence re-score can't top prev_seg with margin).
+        pipeline._last_interim_source = ""
+        await wiring._commit_output("idle")
+        self.assertTrue(
+            pipeline._pmm_owns_caption,
+            "Pause-hold MUST keep ownership on no-evidence empty-src "
+            "commit during PREVIEW.",
+        )
+        self.assertEqual(
+            pipeline.pmm.state.kind, "PREVIEW",
+            "PREVIEW state MUST persist across an empty-src pause.",
+        )
+        self.assertEqual(pipeline.pmm.cursor, starting_cursor)
+
+        # 4) Pastor continues with remainder Korean + Gemini delivers
+        # final English for the full sentence. Reset the per-utterance
+        # buffer state so the next frame is treated as a fresh turn.
+        wiring.buffers.source = ""
+        wiring.buffers.source_at_first_output = ""
+        wiring.buffers.has_output = False
+        wiring.buffers.discard_input_until_output = True
+        await callbacks.on_content(
+            GeminiServerContent(
+                input_transcript="이스라엘은 아직 약속의 땅에 씨 한 번 뿌려 보지 못했습니다.",
+                output_transcript="Israel is not yet in the promised land; they haven't sown a single seed.",
+                audio_chunks=(), turn_complete=True, interrupted=False,
+            )
+        )
+
+        # 5) Audience assertions.
+        reviewed_previews = senders.room_reviewed_previews()
+        reviewed_finals = senders.room_reviewed_finals()
+        raw_gemini_finals = [
+            m for m in senders.room_msgs
+            if (m.get("meta") or {}).get("partial") is False
+            and (m.get("meta") or {}).get("mode") == "gemini_live_translate"
+        ]
+        self.assertEqual(
+            len(reviewed_previews), 1,
+            "Exactly one reviewed preview — no duplicates.",
+        )
+        self.assertLessEqual(
+            len(reviewed_finals), 1,
+            "At most one reviewed final (from the confirming "
+            "remainder commit).",
+        )
+        self.assertEqual(
+            len(raw_gemini_finals), 0,
+            "Zero raw Gemini finals through the pause + remainder "
+            "flow; got "
+            f"{[m.get('text') for m in raw_gemini_finals]}",
+        )
+        # Cursor advances to exactly past-D005 (index_of(D005) + 1),
+        # never beyond. If the pause-hold branch had released ownership
+        # and the remainder commit confirmed a second time, OR if
+        # multiple segments got confirmed simultaneously, the cursor
+        # would overshoot.
+        d005_idx = next(
+            i for i, s in enumerate(DEUT8_SEGMENTS)
+            if s["segmentId"] == "D005"
+        )
+        self.assertLessEqual(
+            pipeline.pmm.cursor, d005_idx + 1,
+            "Cursor must not overshoot past-D005 for the same segment.",
+        )
+
+    # ---- Progression: the NEXT prepared sentence must still fire ----------
+
+    async def test_next_prepared_sentence_displays_after_pause_hold(self) -> None:
+        """After a pause-hold protected the current preview, the pastor
+        starts the NEXT prepared sentence. The new opening Korean must
+        drive a fresh preview — the pause-hold must not lock the
+        matcher.
+        """
+        senders = _RecordingSenders()
+        pipeline = _make_pipeline_with_segments(senders, DEUT8_SEGMENTS)
+
+        # First prepared sentence's opening — PREVIEW D005.
+        await pipeline.drive_interim("이스라엘은 아직 약속의 땅에")
+        self.assertEqual(pipeline.pmm.state.seg_id, "D005")
+
+        # Pause-hold (force no-evidence branch).
+        pipeline._last_interim_source = ""
+        await pipeline.drive_commit("")
+        self.assertTrue(pipeline._pmm_owns_caption)
+
+        # Pastor confirms the first sentence via a non-empty commit
+        # (the real turn-complete arriving later), which releases
+        # ownership normally.
+        await pipeline.drive_commit(
+            "이스라엘은 아직 약속의 땅에 씨 한 번 뿌려 보지 못했습니다."
+        )
+        self.assertFalse(pipeline._pmm_owns_caption)
+
+        # Pastor begins the NEXT prepared sentence's opening. A fresh
+        # reviewed preview MUST fire for D006.
+        previews_before = len(senders.room_reviewed_previews())
+        await pipeline.drive_interim("첫 수확을 거두려면")
+        previews_after = len(senders.room_reviewed_previews())
+        self.assertGreater(
+            previews_after, previews_before,
+            "A new reviewed preview MUST fire for the next prepared "
+            "sentence after a confirmed one.",
+        )
+        # The new preview belongs to D006.
+        new_preview = senders.room_reviewed_previews()[-1]
+        self.assertEqual(
+            (new_preview.get("meta") or {}).get("seg_id"), "D006",
+        )
+
+
+class TestOffScriptRecoveryUnderGeminiSparseDelivery(unittest.IsolatedAsyncioTestCase):
+    """Operator directive 2026-11-28: verify legitimate off-script
+    recovery with Gemini Live's observed sparse-update pattern — one
+    or two complete Korean sentences per turn, NOT four fragments.
+
+    Gemini Live emits 1-2 input_transcript updates per sentence.
+    Deepgram emits 5-20 Korean partials per sentence. `_from_preview`'s
+    `deviation_streak=4` gate is structurally unreachable pre-commit
+    under Gemini's pattern, so off-script recovery MUST use commit-
+    time evidence.
+
+    `_on_commit` emits `RequestLiveTranslation` whenever the commit's
+    whole-sentence similarity to the preview seg's original falls
+    below `score_min` — in BOTH the "partial of the same sentence the
+    pastor is still speaking" case AND the "clear off-script" case.
+    The particle-tolerant substring check in `drive_commit`'s
+    preview-shown-no-confirm branch distinguishes them:
+
+      - src IS compact/particle-stripped substring of preview seg's
+        original → continuation. Preserve hold, record seg in backup
+        window so late tail Gemini English is still gated.
+
+      - src is NOT substring → clear off-script. Release ownership,
+        record nothing, fall through so main.py broadcasts the raw
+        Gemini final.
+
+    Preserved distinctions (must remain true):
+      - Silence / English-side idle commit is NOT off-script evidence
+        (empty-src PREVIEW branch holds).
+      - A continuing Korean fragment from the prepared sentence stays
+        protected (particle-tolerant substring check).
+      - Clear unrelated Korean has a practical recovery path (release
+        on NON-substring commit).
+    """
+
+    async def test_single_unrelated_korean_sentence_falls_back_to_gemini(self) -> None:
+        """User's exact scenario: opening → pause → ONE complete
+        unrelated Korean sentence as ONE input-transcription update
+        → Gemini English output. Live fallback MUST occur.
+        """
+        senders = _RecordingSenders()
+        pipeline = _make_pipeline_with_segments(senders, DEUT8_SEGMENTS)
+
+        # Phase 1: opening Korean → PREVIEW D005, reviewed broadcast.
+        await pipeline.drive_interim("이스라엘은 아직 약속의 땅에")
+        self.assertTrue(pipeline._pmm_owns_caption)
+        self.assertEqual(pipeline.pmm.state.kind, "PREVIEW")
+        self.assertEqual(pipeline.pmm.state.seg_id, "D005")
+        self.assertEqual(len(senders.room_reviewed_previews()), 1)
+
+        # Phase 2: pause with empty-src idle commit → hold (prior fix).
+        pipeline._last_interim_source = ""
+        held = await pipeline.drive_commit("")
+        self.assertTrue(held, "Pause must be consumed (hold)")
+        self.assertTrue(pipeline._pmm_owns_caption, "Pause must hold")
+
+        # Phase 3: ONE complete off-script Korean sentence as a single
+        # input-transcription update. Gemini's sparse pattern.
+        offscript_korean = (
+            "오늘 점심 메뉴는 김치찌개와 된장국이었고 다들 맛있게 먹었습니다."
+        )
+        await pipeline.drive_interim(offscript_korean)
+
+        # Phase 4: Gemini commit for the off-script content. main.py
+        # should broadcast raw English (pmm_handled=False).
+        pre_recent_ko_len = len(pipeline._recent_confirmed_ko)
+        pmm_handled = await pipeline.drive_commit(offscript_korean)
+
+        self.assertFalse(
+            pmm_handled,
+            "ONE clearly unrelated Korean sentence (NOT substring of "
+            "the preview seg's original) MUST fall through to live "
+            "translation under Gemini's sparse delivery pattern.",
+        )
+        self.assertFalse(
+            pipeline._pmm_owns_caption,
+            "Clear off-script commit MUST release caption ownership.",
+        )
+        # Backup window MUST NOT absorb the off-script content —
+        # otherwise subsequent live English might be silently
+        # suppressed.
+        self.assertEqual(
+            len(pipeline._recent_confirmed_ko), pre_recent_ko_len,
+            "Off-script commit MUST NOT pollute the backup window — "
+            "neither the preview seg nor the off-script src should "
+            "be recorded.",
+        )
+        # Cursor MUST NOT have advanced (no confirmation).
+        self.assertEqual(
+            pipeline.pmm.cursor, 0,
+            "Cursor must NOT advance on off-script fallback.",
+        )
+
+    async def test_two_distinct_unrelated_korean_updates_also_recover(self) -> None:
+        """Variant of the above with TWO distinct Korean updates (still
+        sparse — far below deviation_streak=4). Live fallback MUST
+        still occur at commit time.
+        """
+        senders = _RecordingSenders()
+        pipeline = _make_pipeline_with_segments(senders, DEUT8_SEGMENTS)
+
+        # Opening → PREVIEW D005.
+        await pipeline.drive_interim("이스라엘은 아직 약속의 땅에")
+        self.assertTrue(pipeline._pmm_owns_caption)
+        self.assertEqual(pipeline.pmm.state.seg_id, "D005")
+
+        # Pause-hold.
+        pipeline._last_interim_source = ""
+        await pipeline.drive_commit("")
+        self.assertTrue(pipeline._pmm_owns_caption)
+
+        # Two distinct off-script updates. Both are complete, unrelated
+        # sentences.
+        offscript_a = "오늘 교회 식당 점심 메뉴가 궁금했습니다."
+        offscript_b = "다음 주에 특별 집회가 있다고 들었습니다."
+        await pipeline.drive_interim(offscript_a)
+        await pipeline.drive_interim(offscript_b)
+
+        pre_recent_ko_len = len(pipeline._recent_confirmed_ko)
+        pmm_handled = await pipeline.drive_commit(offscript_b)
+
+        self.assertFalse(
+            pmm_handled,
+            "TWO distinct unrelated Korean updates + commit MUST "
+            "fall through to live translation.",
+        )
+        self.assertFalse(pipeline._pmm_owns_caption)
+        self.assertEqual(
+            len(pipeline._recent_confirmed_ko), pre_recent_ko_len,
+            "Off-script path MUST NOT pollute the backup window.",
+        )
+
+    async def test_continuation_substring_still_held_not_released(self) -> None:
+        """The substring check MUST protect a continuation fragment
+        that IS a (particle-tolerant) substring of the preview seg's
+        original — the pastor is still speaking the same sentence.
+
+        The fragment must be chosen below the length that
+        `lookup._similarity` boosts substring matches on (compact length
+        < _MIN_CONTAINED_CHARS=8), otherwise _on_commit would confirm
+        the preview outright and release ownership via _on_confirm —
+        exercising a different path than the substring protection
+        we want to verify.
+        """
+        senders = _RecordingSenders()
+        pipeline = _make_pipeline_with_segments(senders, DEUT8_SEGMENTS)
+
+        # Opening → PREVIEW D005. The full D005 original is
+        # "이스라엘은 아직 약속의 땅에 씨 한 번 뿌려 보지 못했습니다."
+        await pipeline.drive_interim("이스라엘은 아직 약속의 땅에")
+        self.assertTrue(pipeline._pmm_owns_caption)
+        self.assertEqual(pipeline.pmm.state.seg_id, "D005")
+
+        # Pause-hold.
+        pipeline._last_interim_source = ""
+        await pipeline.drive_commit("")
+        self.assertTrue(pipeline._pmm_owns_caption)
+
+        # Short continuation fragment: 5 compact chars — above
+        # CONTINUATION_MIN_CHARS=4 (our substring gate fires) and below
+        # _MIN_CONTAINED_CHARS=8 (lookup._similarity does NOT boost
+        # into the confirm band; _on_commit emits RequestLiveTranslation
+        # instead of ConfirmAndAdvanceCursor). This exercises the
+        # substring-vs-off-script distinction cleanly.
+        continuation_fragment = "이스라엘은"  # 5 chars, substring of D005
+        pmm_handled = await pipeline.drive_commit(continuation_fragment)
+
+        self.assertTrue(
+            pmm_handled,
+            "A continuation fragment (substring of preview seg) MUST "
+            "be consumed — don't let raw Gemini half-sentence English "
+            "overwrite the on-screen reviewed caption.",
+        )
+        self.assertTrue(
+            pipeline._pmm_owns_caption,
+            "Continuation fragment MUST preserve preview ownership.",
+        )
+        # Backup window populated so late-tail Gemini partials/finals
+        # are gated.
+        self.assertGreater(
+            len(pipeline._recent_confirmed_ko), 0,
+            "Continuation path records seg's original in backup window.",
+        )
+
+    async def test_prepared_matching_resumes_after_offscript_fallback(self) -> None:
+        """After an off-script sentence falls back to Gemini (above),
+        the pastor returns to the prepared manuscript. The NEXT
+        prepared sentence's opening must drive a fresh preview — the
+        off-script detour must not lock the matcher.
+        """
+        senders = _RecordingSenders()
+        pipeline = _make_pipeline_with_segments(senders, DEUT8_SEGMENTS)
+
+        # Opening → PREVIEW D005.
+        await pipeline.drive_interim("이스라엘은 아직 약속의 땅에")
+        previews_initial = len(senders.room_reviewed_previews())
+        self.assertEqual(previews_initial, 1)
+
+        # Off-script turn (one sentence, one commit) → fallback.
+        offscript = "오늘 점심 메뉴는 김치찌개와 된장국이었고 다들 맛있게 먹었습니다."
+        await pipeline.drive_interim(offscript)
+        pmm_handled = await pipeline.drive_commit(offscript)
+        self.assertFalse(pmm_handled, "Off-script must fall through")
+        self.assertFalse(pipeline._pmm_owns_caption)
+
+        # Pastor returns to the manuscript. Next segment's opening.
+        # D006 is cursor-adjacent (cursor still at 0 since off-script
+        # didn't confirm) — wait, actually since D005 didn't confirm
+        # cursor is 0 and D006 is 5 segs away. The non-adjacent
+        # one-confirmation fast-path (Gemini partial_confirm_count=1)
+        # applies.
+        await pipeline.drive_interim("첫 수확을 거두려면")
+        previews_after_resume = len(senders.room_reviewed_previews())
+        self.assertGreater(
+            previews_after_resume, previews_initial,
+            "A new reviewed preview MUST fire for the next prepared "
+            "sentence after off-script fallback — matcher is not "
+            "locked.",
+        )
+        new_preview = senders.room_reviewed_previews()[-1]
+        self.assertEqual(
+            (new_preview.get("meta") or {}).get("seg_id"), "D006",
+        )
+        self.assertTrue(pipeline._pmm_owns_caption)
 
 
 if __name__ == "__main__":

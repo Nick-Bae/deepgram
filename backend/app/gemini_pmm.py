@@ -167,6 +167,37 @@ CONFIRMED_KO_WINDOW_SEC: float = 6.0
 CONTINUATION_MIN_CHARS: int = 4
 
 
+def _src_is_tail_of_segment(src: str, seg_original: str) -> bool:
+    """Standalone particle-tolerant substring check: is `src` a
+    (compact or particle-stripped) substring of `seg_original`?
+
+    Used by drive_commit's preview-shown-no-confirm branch to tell
+    "partial of the same sentence the pastor is still speaking" from
+    "clear off-script sentence". Mirrors the length-gated checks used
+    in `_is_tail_of_recent_confirmed`, but against a single segment
+    original instead of the recent-confirmed window.
+    """
+    if not src or not seg_original:
+        return False
+    src_compact = _compact(src)
+    seg_compact = _compact(seg_original)
+    if not src_compact or not seg_compact:
+        return False
+    if (
+        len(src_compact) >= CONTINUATION_MIN_CHARS
+        and src_compact in seg_compact
+    ):
+        return True
+    src_particles = strip_ko_particles(src)
+    seg_particles = strip_ko_particles(seg_original)
+    if (
+        len(src_particles) >= 8
+        and src_particles in seg_particles
+    ):
+        return True
+    return False
+
+
 class GeminiPMMPipeline:
     """Per-WS-session PMM pipeline for the Gemini Live Translate route.
 
@@ -632,30 +663,42 @@ class GeminiPMMPipeline:
                     self._has_fresh_input_since_commit = False
                     self._last_interim_source = ""
                     return True
-                # No justified evidence — fall through, let the raw
-                # Gemini final broadcast so genuine off-script
-                # content is not suppressed by a tentative preview.
-                # Reset state to IDLE so the next utterance starts
-                # clean (otherwise _from_preview's strict corrective-
-                # replacement gates would block fresh previews for
-                # the pastor's next segment). Release caption
-                # ownership so subsequent English partials can
-                # broadcast. CRITICALLY: do NOT record the preview
-                # seg's original in _recent_confirmed_ko — that
-                # would silently treat an unconfirmed preview as a
-                # confirmed match and suppress legitimate
-                # off-script content.
+                # No justified evidence — but an empty-src commit is
+                # Gemini's English-side idle/turn-complete tick, NOT
+                # proof the pastor moved beyond the previewed segment.
+                # Under Gemini Live's independent input/output streams,
+                # an English-side tick can fire during a brief pause
+                # while the pastor is still speaking the prepared
+                # sentence. Deepgram's protection (main.py:3648-3666
+                # [A][skip][pmm-preview-shown]) never fires on an
+                # English-side tick because Deepgram's commit path is
+                # driven by Korean transcript events only — an
+                # English-side idle has no analogue there. Mirror that
+                # protection here: HOLD the PREVIEW and keep caption
+                # ownership. The pause will either (a) end with more
+                # Korean that confirms the same seg, (b) end with
+                # off-script Korean that _from_preview transitions
+                # out of PREVIEW cleanly, or (c) continue silently —
+                # in which case the reviewed caption stays displayed
+                # and is corrected only when the pastor actually says
+                # something that scores differently. Release-on-pause
+                # was the mechanism that let raw Gemini English
+                # overwrite early-prepared previews during brief
+                # pauses (operator report 2026-11-27, after the
+                # beddfa5f early-display fix). CRITICALLY: still do
+                # NOT record the preview seg's original in
+                # _recent_confirmed_ko (the tentative-preview
+                # directive stands) — ownership alone suppresses
+                # partials while PREVIEW is held; it is not a
+                # confirmed match.
                 _diag(
-                    "commit_preview_empty_src_no_evidence",
+                    "commit_preview_empty_src_hold",
                     seg=prev_seg_id,
                     src_clip=_clip(interim_src),
                     top_score=score_for_diag,
                 )
-                self.pmm.reset_for_next_utterance()
                 self._has_fresh_input_since_commit = False
-                self._last_interim_source = ""
-                self._pmm_owns_caption = False
-                return False
+                return True
             # Non-PREVIEW states (CANDIDATE, DEVIATED) under empty
             # snapshot. Mirror the transition _on_commit would have
             # made with non-empty text: progressive_matcher._on_commit
@@ -707,44 +750,91 @@ class GeminiPMMPipeline:
                 # genuinely new Korean arrives.
                 self._has_fresh_input_since_commit = False
             if not pmm_confirmed and was_previewing:
-                _diag(
-                    "commit_preview_shown_no_confirm",
-                    prev_state_kind=prior_state.kind,
-                    prev_seg=getattr(prior_state, "seg_id", None),
-                    src_clip=_clip(src),
-                    owns_before=self._pmm_owns_caption,
-                )
-                # Preview-before-commit guard. Mirrors Deepgram's
-                # [A][skip][pmm-preview-shown] at main.py:3618-3636.
-                # The preview broadcast the reviewed English for a
-                # specific seg_id (prior_state.seg_id); record that
-                # seg's ORIGINAL Korean (not the pastor's spoken src)
-                # so subsequent partials/finals carrying ANY tail of
-                # that segment are caught by the backup window.
+                # Evidence-based deviation handling for Gemini's sparse
+                # delivery pattern. Deepgram emits 5-20 Korean partials
+                # per sentence so `_from_preview` reaches
+                # `deviation_streak=4` BEFORE commit — ClearPreview
+                # releases ownership and commit arrives with PMM out
+                # of PREVIEW. Gemini Live emits 1-2 input_transcript
+                # updates per sentence; deviation_streak is structurally
+                # unreachable pre-commit, so the commit itself is the
+                # only surviving deviation signal.
+                #
+                # _on_commit emits RequestLiveTranslation whenever the
+                # commit's whole-sentence similarity to the preview
+                # seg's original falls below score_min — i.e. in both
+                # the "partial of the same sentence the pastor is
+                # still speaking" case AND the "off-script sentence"
+                # case. Use a particle-tolerant substring check to
+                # distinguish them:
+                #
+                #   - src IS compact/particle-tolerant substring of
+                #     preview_seg.original → continuation. Preserve
+                #     the preview (keep ownership, record seg + src
+                #     in backup window so late tail Gemini English
+                #     is still gated). Mirrors Deepgram's
+                #     [A][skip][pmm-preview-shown] at main.py:3648.
+                #
+                #   - src is NOT substring → clear off-script. Release
+                #     ownership and fall through so main.py broadcasts
+                #     the raw Gemini final (live fallback). Do NOT
+                #     record anything — recording either the preview
+                #     seg's original or the off-script src in the
+                #     backup window would silently suppress legitimate
+                #     subsequent live English.
                 prev_seg_id = getattr(prior_state, "seg_id", None)
+                prev_seg = None
                 if prev_seg_id:
-                    seg = next(
+                    prev_seg = next(
                         (s for s in self.pmm.segments
                          if str(s.get("segmentId") or "") == prev_seg_id),
                         None,
                     )
-                    if seg:
-                        orig = str(seg.get("original") or "").strip()
-                        if orig:
-                            self._recent_confirmed_ko.append(
-                                (time.time(), orig)
-                            )
-                # Always record the pastor's commit Korean too as a
-                # fallback for finals whose Korean doesn't trace back
-                # to a known seg.
+                prev_seg_original = (
+                    str(prev_seg.get("original") or "").strip()
+                    if prev_seg else ""
+                )
+                src_is_continuation = (
+                    bool(prev_seg_original)
+                    and _src_is_tail_of_segment(src, prev_seg_original)
+                )
+                _diag(
+                    "commit_preview_shown_no_confirm",
+                    prev_state_kind=prior_state.kind,
+                    prev_seg=prev_seg_id,
+                    src_clip=_clip(src),
+                    owns_before=self._pmm_owns_caption,
+                    src_is_continuation=src_is_continuation,
+                )
+                if not src_is_continuation:
+                    # Off-script commit under Gemini's sparse pattern.
+                    # Release ownership, record NOTHING, fall through
+                    # so the raw Gemini final reaches the audience.
+                    _diag(
+                        "commit_preview_shown_offscript_release",
+                        prev_seg=prev_seg_id,
+                        src_clip=_clip(src),
+                    )
+                    self._pmm_owns_caption = False
+                    self._has_fresh_input_since_commit = False
+                    self._last_interim_source = ""
+                    return False
+                # Continuation of the preview seg — preserve the
+                # existing guard: record the preview seg's original
+                # so subsequent partials/finals carrying any tail of
+                # that segment are gated by the backup window.
+                if prev_seg_original:
+                    self._recent_confirmed_ko.append(
+                        (time.time(), prev_seg_original)
+                    )
+                # Also record the pastor's commit Korean as a fallback
+                # for finals whose Korean doesn't trace back to a
+                # known seg.
                 src_clean = _norm_ws(src)
                 if src_clean:
                     self._recent_confirmed_ko.append(
                         (time.time(), src_clean)
                     )
-                # Same post-confirm suppression window behavior as
-                # the confirmed branch — enter the empty-src gate
-                # with fresh-input reset.
                 self._has_fresh_input_since_commit = False
                 self._last_interim_source = ""
                 return True
