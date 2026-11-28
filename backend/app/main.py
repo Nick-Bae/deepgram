@@ -5278,6 +5278,22 @@ async def ws_stt_gemini_live_translate(websocket: WebSocket):
         text = _buffers.output.strip()
         if not text:
             return
+        # Session capture: record commit entry with reason + snapshot
+        # inputs (output text + src snapshot) so an offline replay can
+        # reproduce idle-driven commits without re-running the timers.
+        try:
+            from app import pmm_capture as _capture
+            if _capture.is_enabled():
+                _capture.write(
+                    "timer",
+                    event="commit_output",
+                    reason=reason,
+                    output_clip=text[:120],
+                    src_snapshot_clip=_buffers.source_at_first_output.strip()[:120],
+                    source_clip=_buffers.source.strip()[:120],
+                )
+        except Exception:
+            pass
         # Use the SNAPSHOT (source_at_first_output) for every
         # downstream decision — pipeline dedup, reviewed-text lookup,
         # same-Korean dedup, AND the viewer's src label. The running
@@ -5358,6 +5374,21 @@ async def ws_stt_gemini_live_translate(websocket: WebSocket):
             else max(0.0, delay)
         )
         grace_delay = GEMINI_LIVE_MID_SENTENCE_GRACE_MS / 1000.0
+        # Session capture: record scheduling + timing so an offline
+        # replay can emulate idle-driven commits (which fire without a
+        # corresponding provider frame).
+        try:
+            from app import pmm_capture as _capture
+            if _capture.is_enabled():
+                _capture.write(
+                    "timer",
+                    event="idle_flush_scheduled",
+                    delay_s=effective_delay,
+                    grace_s=grace_delay,
+                    snapshot_clip=(snapshot or "")[:120],
+                )
+        except Exception:
+            pass
 
         async def _flush_if_idle() -> None:
             try:

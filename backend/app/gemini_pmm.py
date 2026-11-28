@@ -347,9 +347,11 @@ class GeminiPMMPipeline:
 
                 self._send_to_producer = _wrap_host
                 self._broadcast_to_room = _wrap_room
-                # One-shot session_init with the sermon segments so an
-                # offline replay can rebuild the matcher inputs.
+                # One-shot session_init with the sermon segments AND the
+                # starting matcher state so an offline replay can rebuild
+                # the matcher inputs end-to-end.
                 try:
+                    _initial_state = getattr(self.pmm, "state", None)
                     _capture.write(
                         "session_init",
                         org_id=self.org_id,
@@ -360,6 +362,11 @@ class GeminiPMMPipeline:
                         provider=self.provider,
                         src_lang_full=self.src_lang_full,
                         tgt_lang_full=self.tgt_lang_full,
+                        sermon_id=getattr(self.pmm, "sermon_id", None),
+                        matcher_enabled=bool(getattr(self.pmm, "enabled", False)),
+                        initial_cursor=int(getattr(self.pmm, "cursor", 0) or 0),
+                        initial_state_kind=getattr(_initial_state, "kind", None),
+                        initial_state_seg_id=getattr(_initial_state, "seg_id", None),
                         segments=list(getattr(self.pmm, "segments", []) or []),
                     )
                 except Exception:
