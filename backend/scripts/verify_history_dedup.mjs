@@ -229,12 +229,25 @@ await inject({
   orgId: 'gemini-local-test', roomId: FAKE_ROOM_ID,
 }, 'after S009 reviewed final');
 
+// Let the pacing queue (enqueueEnglish → updateEnglishPace) drain.
+// `computeLingerMs` gives each short sentence a few seconds dwell.
+await sleep(6000);
+await snapshot('after S009 reviewed final +6s (pacing drain)');
+
 const s009Rows = await page.evaluate(() => window.__rows());
 const s009VisibleAsCurrent = s009Rows.some((r) => r.role === 'current'
   && (r.text.includes('Keep that question in mind') || r.text === 'Keep that question in mind.'));
+// Does the repeated sentence appear twice (once for S008 seq=2001 and
+// once for S009 seq=2003)? Row text alone can't distinguish; we're
+// relying on the composeDisplayLines output plus the seq-aware dedup
+// unit tests to confirm ownership.
+const repeatedCount = s009Rows.filter((r) =>
+  r.text === "Why not wait until they'd brought in their first harvest?").length;
 write({ t_ms: Date.now(), kind: 'count', scenario: 'Q2c',
-  s009_current_contains_unique_sentence: s009VisibleAsCurrent });
+  s009_current_contains_unique_sentence: s009VisibleAsCurrent,
+  repeated_sentence_row_count: repeatedCount });
 console.log(`\n[Q2c counts] S009 current contains 'Keep that question in mind.': ${s009VisibleAsCurrent}`);
+console.log(`[Q2c counts] Repeated-sentence occurrences across visible rows: ${repeatedCount}`);
 
 write({ t_ms: Date.now(), kind: 'meta', event: 'done' });
 try { fs.fsyncSync(out); fs.closeSync(out); } catch (_) {}

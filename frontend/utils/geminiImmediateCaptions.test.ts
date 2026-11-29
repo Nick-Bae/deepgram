@@ -253,16 +253,54 @@ test("reviewed final with preview-row removal (post-fix): each S008 sentence app
 
 test("cross-segment intentional repetition: S009 unique sentence still displays after S008 rows", () => {
   // S009 happens to repeat S008's second sentence verbatim, then
-  // continues with an original sentence. The repeated sentence may
-  // be suppressed by recentEnTextRef (that's a design choice of
-  // enqueueEnglish and not under test here), but the S009-only
-  // sentence must still appear.
+  // continues with an original sentence. With seq-aware dedup, the
+  // repeated-sentence entry is kept as its own S009 occurrence AND
+  // the unique S009 sentence displays.
   const entries: CaptionEntry[] = [
     entry(2, 2001, S008_SENT1),
     entry(3, 2001, S008_SENT2),
-    entry(4, 2003, "Keep that question in mind."),
+    entry(5, 2003, S008_SENT2),                  // S009's occurrence
+    entry(6, 2003, "Keep that question in mind."),
   ];
   const lines = composeDisplayLines(entries, null, 4);
+  assert.equal(lines.length, 4);
   assert.equal(lines[lines.length - 1], "Keep that question in mind.");
-  assert.equal(lines.length, 3);
+  // The repeated sentence appears twice in history (once per owning
+  // segment). Compose just renders; the ownership distinction lives
+  // on CaptionEntry.seq.
+  assert.equal(lines.filter((l) => l === S008_SENT2).length, 2);
+  assert.equal(entries.filter((e) => e.text === S008_SENT2)[0].seq, 2001);
+  assert.equal(entries.filter((e) => e.text === S008_SENT2)[1].seq, 2003);
+});
+
+// Regression: seq-aware dedup in enqueueEnglish and
+// admitGeminiFinalImmediately. Models the filter predicates as pure
+// comparisons over (normalized text, seq) tuples so the rule can be
+// covered by unit tests without mounting the hook.
+function wouldSuppress(
+  displayed: readonly CaptionEntry[],
+  incomingSeq: number | null,
+  incomingText: string,
+): boolean {
+  const n = incomingText.trim().toLocaleLowerCase();
+  return displayed.some(
+    (e) => e.text.trim().toLocaleLowerCase() === n && e.seq === incomingSeq,
+  );
+}
+
+test("seq-aware dedup: duplicate delivery of the same final (new + legacy shape) is suppressed", () => {
+  const displayed: CaptionEntry[] = [entry(2, 2001, S008_SENT2)];
+  // Second copy arrives with same seq and same text — must be suppressed.
+  assert.equal(wouldSuppress(displayed, 2001, S008_SENT2), true);
+});
+
+test("seq-aware dedup: cross-segment textual repetition (different seq, same text) passes", () => {
+  const displayed: CaptionEntry[] = [entry(2, 2001, S008_SENT2)];
+  // S009 reviewed final seq=2003 with the same wording must NOT be suppressed.
+  assert.equal(wouldSuppress(displayed, 2003, S008_SENT2), false);
+});
+
+test("seq-aware dedup: a truly new sentence (no prior entry at any seq) passes", () => {
+  const displayed: CaptionEntry[] = [entry(2, 2001, S008_SENT2)];
+  assert.equal(wouldSuppress(displayed, 2003, "Keep that question in mind."), false);
 });

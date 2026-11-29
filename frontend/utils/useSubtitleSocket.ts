@@ -185,7 +185,13 @@ export function useSubtitleSocket(explicitUrl?: string, opts: Options = {}) {
   const avgEnIntervalRef = useRef<number | null>(null);
   const displaySpeedRef = useRef(1);
   const highestFinalSeqRef = useRef(0);
-  const recentEnTextRef = useRef<Map<string, number>>(new Map());
+  // Normalized-text → { seenAt, seq } map used to dedup repeat
+  // broadcasts within EN_DUPLICATE_SUPPRESS_MS. Pairing the timestamp
+  // with the owning seq preserves duplicate-delivery protection for
+  // two shapes of the same final (same seq + same text) while
+  // allowing the pastor to legitimately repeat a sentence in a later
+  // segment (different seq + same text).
+  const recentEnTextRef = useRef<Map<string, { seenAt: number; seq: number | null }>>(new Map());
   const pendingDomTraceRef = useRef<Map<number, {
     receivedAt: number;
     revision: number;
@@ -298,7 +304,7 @@ export function useSubtitleSocket(explicitUrl?: string, opts: Options = {}) {
     const entry = { ...next, addedAt: now };
     enDisplayRef.current = enDisplayRef.current.concat(entry).slice(-maxLines);
     const normalized = normalizeDisplayText(entry.text);
-    if (normalized) recentEnTextRef.current.set(normalized, now);
+    if (normalized) recentEnTextRef.current.set(normalized, { seenAt: now, seq: entry.seq });
     syncEnglishLines();
 
     const dwell = computeLingerMs(entry.text);
@@ -309,17 +315,28 @@ export function useSubtitleSocket(explicitUrl?: string, opts: Options = {}) {
   function enqueueEnglish(seq: number | null, lines: string[]) {
     if (!lines.length) return;
     const now = Date.now();
-    for (const [text, seenAt] of recentEnTextRef.current) {
-      if (now - seenAt > EN_DUPLICATE_SUPPRESS_MS) recentEnTextRef.current.delete(text);
+    for (const [text, meta] of recentEnTextRef.current) {
+      if (now - meta.seenAt > EN_DUPLICATE_SUPPRESS_MS) recentEnTextRef.current.delete(text);
     }
     const filteredLines = lines.filter((line) => {
       const normalized = normalizeDisplayText(line);
       if (!normalized) return false;
-      const recentlyShownAt = recentEnTextRef.current.get(normalized);
-      if (recentlyShownAt && now - recentlyShownAt < EN_DUPLICATE_SUPPRESS_MS) return false;
-      const queued = enQueueRef.current.some((entry) => normalizeDisplayText(entry.text) === normalized);
+      // Seq-aware dedup: suppress only when the SAME seq has already
+      // been seen with this text (duplicate delivery — e.g. the backend
+      // emits both the new-shape and legacy-shape copy of a reviewed
+      // final). A different seq with the same text is the pastor
+      // legitimately repeating the sentence in a later segment and
+      // must pass. Preview entries carry seq=null and are handled by
+      // the in-place preview-replacement path above, so the null
+      // vs. null case never reaches here under current flows.
+      const recentlyShown = recentEnTextRef.current.get(normalized);
+      if (recentlyShown && now - recentlyShown.seenAt < EN_DUPLICATE_SUPPRESS_MS
+          && recentlyShown.seq === seq) return false;
+      const queued = enQueueRef.current.some((entry) =>
+        normalizeDisplayText(entry.text) === normalized && entry.seq === seq);
       if (queued) return false;
-      const displayed = enDisplayRef.current.some((entry) => normalizeDisplayText(entry.text) === normalized);
+      const displayed = enDisplayRef.current.some((entry) =>
+        normalizeDisplayText(entry.text) === normalized && entry.seq === seq);
       return !displayed;
     });
     if (!filteredLines.length) return;
@@ -420,8 +437,8 @@ export function useSubtitleSocket(explicitUrl?: string, opts: Options = {}) {
     if (!lines.length) return;
     const now = Date.now();
     const queueDepthAtReceipt = enQueueRef.current.length;
-    for (const [text, seenAt] of recentEnTextRef.current) {
-      if (now - seenAt > EN_DUPLICATE_SUPPRESS_MS) recentEnTextRef.current.delete(text);
+    for (const [text, meta] of recentEnTextRef.current) {
+      if (now - meta.seenAt > EN_DUPLICATE_SUPPRESS_MS) recentEnTextRef.current.delete(text);
     }
     const filteredLines = lines.filter((line) => {
       const normalized = normalizeDisplayText(line);
@@ -433,11 +450,17 @@ export function useSubtitleSocket(explicitUrl?: string, opts: Options = {}) {
       // Preserve the existing text-based duplicate policy. Same-sequence
       // revisions are allowed through so they can replace their own entries.
       if (enDisplayRef.current.some((entry) => entry.seq === seq)) return true;
-      const recentlyShownAt = recentEnTextRef.current.get(normalized);
-      if (recentlyShownAt && now - recentlyShownAt < EN_DUPLICATE_SUPPRESS_MS) return false;
-      const queued = enQueueRef.current.some((entry) => normalizeDisplayText(entry.text) === normalized);
+      // Seq-aware dedup (same rationale as enqueueEnglish above):
+      // suppress only when the SAME seq already carries this text.
+      // Cross-segment textual repetition is intentional and passes.
+      const recentlyShown = recentEnTextRef.current.get(normalized);
+      if (recentlyShown && now - recentlyShown.seenAt < EN_DUPLICATE_SUPPRESS_MS
+          && recentlyShown.seq === seq) return false;
+      const queued = enQueueRef.current.some((entry) =>
+        normalizeDisplayText(entry.text) === normalized && entry.seq === seq);
       if (queued) return false;
-      return !enDisplayRef.current.some((entry) => normalizeDisplayText(entry.text) === normalized);
+      return !enDisplayRef.current.some((entry) =>
+        normalizeDisplayText(entry.text) === normalized && entry.seq === seq);
     });
     if (!filteredLines.length) {
       if (VIEWER_LATENCY_TRACE) console.info("[VIEWER_LATENCY] final_rejected", {
@@ -468,7 +491,7 @@ export function useSubtitleSocket(explicitUrl?: string, opts: Options = {}) {
     enDisplayRef.current = admitImmediateCaption(nextDisplay, entries, seq, maxLines);
     for (const entry of entries) {
       const normalized = normalizeDisplayText(entry.text);
-      if (normalized) recentEnTextRef.current.set(normalized, now);
+      if (normalized) recentEnTextRef.current.set(normalized, { seenAt: now, seq: entry.seq });
     }
     // A prior caption can leave an empty-queue dwell timer behind. It must
     // not gate this final or wake later and mutate the immediate-only state.
@@ -563,7 +586,7 @@ export function useSubtitleSocket(explicitUrl?: string, opts: Options = {}) {
     const entry: DisplayEntry = { id: idCounterRef.current++, seq: null, text, addedAt: now };
     enDisplayRef.current = enDisplayRef.current.concat(entry).slice(-maxLines);
     const normalized = normalizeDisplayText(text);
-    if (normalized) recentEnTextRef.current.set(normalized, now);
+    if (normalized) recentEnTextRef.current.set(normalized, { seenAt: now, seq: null });
     displaceLiveGeminiPartialForReviewed();
     syncEnglishLines();
     setEnFinal(text);
@@ -596,7 +619,7 @@ export function useSubtitleSocket(explicitUrl?: string, opts: Options = {}) {
       .concat(replacement)
       .concat(enDisplayRef.current.slice(idx + 1));
     const normalized = normalizeDisplayText(text);
-    if (normalized) recentEnTextRef.current.set(normalized, now);
+    if (normalized) recentEnTextRef.current.set(normalized, { seenAt: now, seq: null });
     displaceLiveGeminiPartialForReviewed();
     syncEnglishLines();
     setEnFinal(text);
