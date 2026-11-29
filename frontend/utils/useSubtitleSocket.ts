@@ -5,6 +5,7 @@ import { API_URL, enforceSecureProtocol } from "./urls";
 import { isTerminalRoomClose } from "../lib/wsCloseClassify";
 import {
   admitImmediateCaption,
+  composeDisplayLines,
   isGeminiFinal,
   isGeminiTranslation,
   hasStrongSentenceEnding,
@@ -212,19 +213,7 @@ export function useSubtitleSocket(explicitUrl?: string, opts: Options = {}) {
   const previewUtteranceIdRef = useRef<string | null>(null);
 
   function syncEnglishLines() {
-    const preview = geminiPreviewRef.current;
-    if (!preview) {
-      setEnLines(enDisplayRef.current.slice(-maxLines).map((entry) => entry.text));
-      return;
-    }
-    const completedCapacity = Math.max(0, maxLines - 1);
-    const completedEntries = preview.prefixSeq === null
-      ? enDisplayRef.current
-      : enDisplayRef.current.filter((entry) => entry.seq !== preview.prefixSeq);
-    const completed = completedCapacity > 0
-      ? completedEntries.slice(-completedCapacity).map((entry) => entry.text)
-      : [];
-    setEnLines(completed.concat(preview.text));
+    setEnLines(composeDisplayLines(enDisplayRef.current, geminiPreviewRef.current, maxLines));
   }
 
   function pushLine(setter: React.Dispatch<React.SetStateAction<string[]>>, text: string) {
@@ -552,6 +541,22 @@ export function useSubtitleSocket(explicitUrl?: string, opts: Options = {}) {
     previewUtteranceIdRef.current = null;
   }
 
+  // Reviewed captions take ownership of the current row. The Gemini
+  // live-partial pipeline — a timer-paced overlay that
+  // syncEnglishLines appends over `enDisplayRef` whenever
+  // `geminiPreviewRef.current` is set — must be torn down so the just-
+  // added reviewed entry isn't immediately overlaid by a stale live
+  // partial. Covers both the "already visible" and "still waiting on
+  // the throttle timer" cases: `cancelPendingGeminiPartial()` bumps
+  // the generation (any pending `applyPendingGeminiPartial` becomes a
+  // no-op) and nulls `pendingGeminiPartialRef`; nulling
+  // `geminiPreviewRef` removes the currently-overlaid partial.
+  // History entries (prior finals) in `enDisplayRef` are preserved.
+  function displaceLiveGeminiPartialForReviewed() {
+    cancelPendingGeminiPartial();
+    geminiPreviewRef.current = null;
+  }
+
   function showReviewedPreview(text: string, utteranceId: string | null | undefined, receivedAt: number) {
     if (!text) return;
     const now = Date.now();
@@ -559,6 +564,7 @@ export function useSubtitleSocket(explicitUrl?: string, opts: Options = {}) {
     enDisplayRef.current = enDisplayRef.current.concat(entry).slice(-maxLines);
     const normalized = normalizeDisplayText(text);
     if (normalized) recentEnTextRef.current.set(normalized, now);
+    displaceLiveGeminiPartialForReviewed();
     syncEnglishLines();
     setEnFinal(text);
     previewLineIdRef.current = entry.id;
@@ -591,6 +597,7 @@ export function useSubtitleSocket(explicitUrl?: string, opts: Options = {}) {
       .concat(enDisplayRef.current.slice(idx + 1));
     const normalized = normalizeDisplayText(text);
     if (normalized) recentEnTextRef.current.set(normalized, now);
+    displaceLiveGeminiPartialForReviewed();
     syncEnglishLines();
     setEnFinal(text);
     previewLineIdRef.current = replacement.id;

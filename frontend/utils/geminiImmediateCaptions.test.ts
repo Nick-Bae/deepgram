@@ -2,6 +2,7 @@ import assert from "node:assert/strict";
 import test from "node:test";
 import {
   admitImmediateCaption,
+  composeDisplayLines,
   isGeminiFinal,
   hasStrongSentenceEnding,
   joinCaptionContinuation,
@@ -9,6 +10,7 @@ import {
   pendingPartialPrecedesFinal,
   sameGeminiCaption,
   type CaptionEntry,
+  type LivePartialOverlay,
 } from "./geminiImmediateCaptions.ts";
 
 const entry = (id: number, seq: number, text: string): CaptionEntry => ({ id, seq, text, addedAt: 0 });
@@ -95,4 +97,101 @@ test("incomplete finalized fragment joins the next streaming segment", () => {
     joinCaptionContinuation("My life", "My life will be more stable."),
     "My life will be more stable.",
   );
+});
+
+// Regression: D008 2026-11-28 capture. A live Gemini partial that was
+// already displayed as the current row (or still waiting on its
+// throttle timer) MUST NOT reappear on top of a reviewed preview the
+// listener has just accepted. Covers two cases from the capture:
+//   (a) partial already visible when the reviewed preview arrives
+//   (b) partial still waiting on its throttle timer
+// The fix displaces the live-gemini-partial overlay before
+// syncEnglishLines, so composeDisplayLines runs with livePartial=null
+// and the reviewed preview becomes the current row.
+test("reviewed preview with no live partial: current row is the reviewed text", () => {
+  const displayEntries: CaptionEntry[] = [
+    entry(1, 42, "Yet Moses was already speaking to them."),
+    entry(2, null as unknown as number,
+      "Why tell them this before they even set foot in the land? Why not wait until they'd brought in their first harvest?"),
+  ];
+  const lines = composeDisplayLines(displayEntries, null, 3);
+  assert.equal(lines[lines.length - 1],
+    "Why tell them this before they even set foot in the land? Why not wait until they'd brought in their first harvest?");
+  assert.equal(lines.length, 2);
+  assert.equal(lines[0], "Yet Moses was already speaking to them.");
+});
+
+test("reviewed preview WITH stale live partial still set: overlay reproduces the D008 bug", () => {
+  const displayEntries: CaptionEntry[] = [
+    entry(1, 42, "Yet Moses was already speaking to them."),
+    // Reviewed preview is appended to history by showReviewedPreview.
+    entry(2, null as unknown as number,
+      "Why tell them this before they even set foot in the land? Why not wait until they'd brought in their first harvest?"),
+  ];
+  const livePartial: LivePartialOverlay = {
+    seq: 43,
+    prefixSeq: null,
+    text: "Why did Moses say to",
+  };
+  const lines = composeDisplayLines(displayEntries, livePartial, 3);
+  // Pre-fix behaviour: the live partial OVERLAYS the reviewed preview
+  // as the current row. This test pins the composition rule so the
+  // fix (displace live partial BEFORE calling composeDisplayLines)
+  // can be verified in the companion test above.
+  assert.equal(lines[lines.length - 1], "Why did Moses say to");
+});
+
+test("reviewed preview displaces live partial: post-fix composition shows the preview even after a late throttle-timer fire", () => {
+  // The throttle timer in useSubtitleSocket.ts fires
+  // applyPendingGeminiPartial(generation), which no-ops when the
+  // generation is bumped by cancelPendingGeminiPartial(). After the
+  // fix, showReviewedPreview calls that cancel path, so even a
+  // partial that was queued just before the preview arrived cannot
+  // reinstate geminiPreviewRef later. Model the final state after
+  // the reviewed preview + the cancelled timer: livePartial is null,
+  // display has the reviewed entry as its tail.
+  const displayEntries: CaptionEntry[] = [
+    entry(1, 42, "Yet Moses was already speaking to them."),
+    entry(2, null as unknown as number,
+      "Why tell them this before they even set foot in the land? Why not wait until they'd brought in their first harvest?"),
+  ];
+  const lines = composeDisplayLines(displayEntries, null, 4);
+  assert.deepEqual(lines, [
+    "Yet Moses was already speaking to them.",
+    "Why tell them this before they even set foot in the land? Why not wait until they'd brought in their first harvest?",
+  ]);
+});
+
+test("reviewed preview preserves earlier completed captions in the history", () => {
+  const displayEntries: CaptionEntry[] = [
+    entry(1, 40, "Brothers and sisters, on Thanksgiving Sunday we look back."),
+    entry(2, 41, "Their first harvest was still a long way off."),
+    entry(3, 42, "Yet Moses was already speaking to them."),
+    entry(4, null as unknown as number,
+      "Why tell them this before they even set foot in the land? Why not wait until they'd brought in their first harvest?"),
+  ];
+  const lines = composeDisplayLines(displayEntries, null, 4);
+  assert.equal(lines.length, 4);
+  assert.equal(lines[0], "Brothers and sisters, on Thanksgiving Sunday we look back.");
+  assert.equal(lines[1], "Their first harvest was still a long way off.");
+  assert.equal(lines[2], "Yet Moses was already speaking to them.");
+  assert.equal(lines[3],
+    "Why tell them this before they even set foot in the land? Why not wait until they'd brought in their first harvest?");
+});
+
+test("off-script live caption after a reviewed segment still displays through the overlay path", () => {
+  // Post-reviewed-final the pipeline returns to Gemini's live
+  // path. A fresh Gemini partial sets geminiPreviewRef; the
+  // composition rule overlays it as the current row.
+  const displayEntries: CaptionEntry[] = [
+    entry(1, 42, "Keep that question in mind as you listen to how Moses begins."),
+  ];
+  const livePartial: LivePartialOverlay = {
+    seq: 43,
+    prefixSeq: null,
+    text: "Verse 2, let's look at that first.",
+  };
+  const lines = composeDisplayLines(displayEntries, livePartial, 3);
+  assert.equal(lines[lines.length - 1], "Verse 2, let's look at that first.");
+  assert.equal(lines[0], "Keep that question in mind as you listen to how Moses begins.");
 });

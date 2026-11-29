@@ -28,6 +28,34 @@ export function hasStrongSentenceEnding(text: string): boolean {
   return /[.!?。？！][\s"'’”)]*$/.test(text.trim());
 }
 
+export type LivePartialOverlay = {
+  seq: number;
+  prefixSeq: number | null;
+  text: string;
+};
+
+/** Build the visible caption lines from completed display entries,
+ * optionally overlaying a live Gemini partial as the current (last)
+ * row. Mirrors useSubtitleSocket.syncEnglishLines exactly so the
+ * composition rule can be covered by pure tests. */
+export function composeDisplayLines(
+  displayEntries: readonly CaptionEntry[],
+  livePartial: LivePartialOverlay | null,
+  maxLines: number,
+): string[] {
+  if (!livePartial) {
+    return displayEntries.slice(-maxLines).map((e) => e.text);
+  }
+  const completedCapacity = Math.max(0, maxLines - 1);
+  const completedEntries = livePartial.prefixSeq === null
+    ? displayEntries
+    : displayEntries.filter((e) => e.seq !== livePartial.prefixSeq);
+  const completed = completedCapacity > 0
+    ? completedEntries.slice(-completedCapacity).map((e) => e.text)
+    : [];
+  return completed.concat(livePartial.text);
+}
+
 export function joinCaptionContinuation(prefix: string, incoming: string): string {
   const left = prefix.trim();
   const right = incoming.trim();
