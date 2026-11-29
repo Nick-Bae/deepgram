@@ -195,3 +195,74 @@ test("off-script live caption after a reviewed segment still displays through th
   assert.equal(lines[lines.length - 1], "Verse 2, let's look at that first.");
   assert.equal(lines[0], "Keep that question in mind as you listen to how Moses begins.");
 });
+
+// Regression: D008 history-duplicate 2026-11-28 verify run. The
+// reviewed preview arrives as a single full-text entry; the reviewed
+// final arrives with the SAME text, then splitSentences expands it
+// into one row per sentence. Without in-place preview removal, the
+// listener's visible rows contain BOTH the preview's full-text row
+// AND the final's per-sentence rows, duplicating the last sentence.
+// The fix removes the preview entry whose normalized text matches
+// the final's text, then enqueueEnglish adds the split sentences
+// into the freed slot. The next three tests model the state at the
+// composeDisplayLines boundary across the four phases of the fix.
+const S008_FULL =
+  "Why tell them this before they even set foot in the land? Why not wait until they'd brought in their first harvest?";
+const S008_SENT1 = "Why tell them this before they even set foot in the land?";
+const S008_SENT2 = "Why not wait until they'd brought in their first harvest?";
+
+test("reviewed preview alone: single full-text row, no duplicate", () => {
+  const entries: CaptionEntry[] = [entry(1, null as unknown as number, S008_FULL)];
+  const lines = composeDisplayLines(entries, null, 4);
+  assert.deepEqual(lines, [S008_FULL]);
+});
+
+test("reviewed final without preview removal: full-text + split rows produces duplicate (pins the pre-fix state)", () => {
+  // Models what composeDisplayLines produces when the preview row is
+  // still present AND the split-sentence entries have been enqueued.
+  const entries: CaptionEntry[] = [
+    entry(1, null as unknown as number, S008_FULL),     // leftover preview row
+    entry(2, 2001, S008_SENT1),                         // final split sentence 1
+    entry(3, 2001, S008_SENT2),                         // final split sentence 2
+  ];
+  const lines = composeDisplayLines(entries, null, 4);
+  // Last sentence appears twice: once as the trailing clause of the
+  // preview row and once on its own.
+  const last_sentence_as_own_row = lines.filter((l) => l === S008_SENT2).length;
+  const preview_rows_ending_with_last_sentence =
+    lines.filter((l) => l.endsWith(S008_SENT2) && l !== S008_SENT2).length;
+  assert.equal(last_sentence_as_own_row, 1);
+  assert.equal(preview_rows_ending_with_last_sentence, 1);
+});
+
+test("reviewed final with preview-row removal (post-fix): each S008 sentence appears exactly once", () => {
+  // After the dedup fix, when the reviewed final matches the preview
+  // text, the preview entry is removed from enDisplayRef before the
+  // split sentences are enqueued. Resulting entries are only the
+  // per-sentence rows.
+  const entries: CaptionEntry[] = [
+    entry(2, 2001, S008_SENT1),
+    entry(3, 2001, S008_SENT2),
+  ];
+  const lines = composeDisplayLines(entries, null, 4);
+  assert.deepEqual(lines, [S008_SENT1, S008_SENT2]);
+  assert.equal(lines.filter((l) => l === S008_SENT1).length, 1);
+  assert.equal(lines.filter((l) => l === S008_SENT2).length, 1);
+  assert.equal(lines.filter((l) => l.endsWith(S008_SENT2) && l !== S008_SENT2).length, 0);
+});
+
+test("cross-segment intentional repetition: S009 unique sentence still displays after S008 rows", () => {
+  // S009 happens to repeat S008's second sentence verbatim, then
+  // continues with an original sentence. The repeated sentence may
+  // be suppressed by recentEnTextRef (that's a design choice of
+  // enqueueEnglish and not under test here), but the S009-only
+  // sentence must still appear.
+  const entries: CaptionEntry[] = [
+    entry(2, 2001, S008_SENT1),
+    entry(3, 2001, S008_SENT2),
+    entry(4, 2003, "Keep that question in mind."),
+  ];
+  const lines = composeDisplayLines(entries, null, 4);
+  assert.equal(lines[lines.length - 1], "Keep that question in mind.");
+  assert.equal(lines.length, 3);
+});

@@ -852,6 +852,35 @@ export function useSubtitleSocket(explicitUrl?: string, opts: Options = {}) {
                 highestFinalSeqRef.current = seq;
               }
               if (!t) return;
+              // Reviewed final whose text matches the preview entry
+              // currently on screen: splitSentences (below) will enqueue
+              // one row per sentence, but the preview is a single
+              // full-text row. Dedup by normalized text (used by
+              // enqueueEnglish) can't catch this because the preview
+              // string is longer than either individual sentence —
+              // nothing is byte-equal. Remove the preview entry in place
+              // so the final's split-sentence rows take its slot. Narrow
+              // guard: must be a reviewed final, must still have a
+              // preview on screen, and the texts must match normalized.
+              // Non-reviewed live finals fall through to the existing
+              // keep-preview-row + text-dedup path (per the
+              // clearPreviewFromDisplay comment).
+              const isReviewedFinal =
+                (meta as { mode?: unknown }).mode === "reviewed" &&
+                (meta as { is_final?: unknown }).is_final === true;
+              if (isReviewedFinal && previewLineIdRef.current != null) {
+                const previewId = previewLineIdRef.current;
+                const previewEntry = enDisplayRef.current.find((e) => e.id === previewId);
+                if (previewEntry) {
+                  const normPrev = normalizeDisplayText(previewEntry.text);
+                  const normFinal = normalizeDisplayText(displayText);
+                  if (normPrev && normPrev === normFinal) {
+                    enDisplayRef.current = enDisplayRef.current.filter((e) => e.id !== previewId);
+                    recentEnTextRef.current.delete(normPrev);
+                    syncEnglishLines();
+                  }
+                }
+              }
               // Live translation arrived — drop any lingering reviewed preview
               // so pacing shows only the authoritative live text (unconfirmed-
               // commit path). If text matches the preview, dedup below skips it.
