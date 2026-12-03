@@ -48,7 +48,11 @@ def _marker_predicate(marker: str):
     return _pred
 
 
-async def _wait_for_reconnect(backend: BackendProcess, *, timeout: float = 30.0) -> None:
+async def _wait_for_reconnect(backend: BackendProcess, *, timeout: float = 120.0) -> None:
+    # Reconnect backoff is capped-exponential with equal jitter; cap is
+    # REDIS_RECONNECT_CAP_SEC = 60 s (env.py:114). After a 5-minute
+    # outage the delay is at its cap, so worst-case next attempt is
+    # ~60 s. 120 s gives comfortable headroom for jitter + probe.
     deadline = asyncio.get_running_loop().time() + timeout
     marker = "redis pubsub reconnected"
     while asyncio.get_running_loop().time() < deadline:
