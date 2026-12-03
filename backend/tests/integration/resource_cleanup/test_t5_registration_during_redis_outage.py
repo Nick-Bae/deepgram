@@ -142,9 +142,24 @@ async def _run_t5(admin_store, redis_outage_proxies):
         except Exception:
             pass
 
-        # Re-enable Redis and wait for reconnect
+        # Re-enable Redis and wait for the backend's reader loop to
+        # reconnect. The success marker is the log line
+        # "redis pubsub reconnected" (see
+        # test_f27_redis_startup_recovery.py:RECONNECT_SUCCESS_LOG_LINE).
+        # Poll with a 20 s deadline so we don't race the reconnect
+        # backoff.
         await asyncio.to_thread(proxy.set_enabled, True)
-        await asyncio.sleep(6.0)
+        reconnect_marker = "redis pubsub reconnected"
+        deadline = asyncio.get_running_loop().time() + 20.0
+        while asyncio.get_running_loop().time() < deadline:
+            if reconnect_marker in backend.logs():
+                break
+            await asyncio.sleep(0.5)
+        else:
+            raise AssertionError(
+                "Backend did not log 'redis pubsub reconnected' within "
+                "20 s of proxy re-enable; recovery did not occur."
+            )
 
         # Retry — a fresh listener client must succeed.
         listener = ListenerClient(

@@ -4,6 +4,11 @@
 import { useEffect, useRef, useState, useCallback } from 'react';
 import { WS_URL } from './urls';
 import { d } from './debug';
+import {
+  type FanoutSeqState,
+  resetFanoutSeqState,
+  shouldAcceptFanoutMessage,
+} from './fanoutSeqDedup';
 import type { StreamContext } from './streamContext';
 import { appendStreamContextToUrl, getAuthTokenFromSession, getHostTokenFromSession, resolveStreamContext } from './streamContext';
 // F2 v5: shared retry policy. Previously duplicated inline — now consulted
@@ -166,13 +171,16 @@ export function useTranslationSocket({ isProducer = false }: { isProducer?: bool
   const seqRef = useRef(0);
   const nextSeq = () => ++seqRef.current;
 
-  // Redis Pub/Sub fanout dedup: the backend stamps `_rseq` on every cross-instance
+  // Redis Pub/Sub fanout dedup: delegated to a pure module so the
+  // regression tests can exercise the real production function
+  // (see frontend/utils/fanoutSeqDedup.ts and its test file).
+  // Historical note — the backend stamps `_rseq` on every cross-instance
   // broadcast (monotonic per room, from Redis INCR). Under `--max-instances > 1`,
   // a subscription glitch or reconnect race could theoretically deliver the same
   // message twice; dropping any `_rseq` <= the last one we saw makes that a no-op.
   // Cheap to run under `--max-instances=1` too (backend still stamps `_rseq`), so
   // this ships before the Cloud Run bump.
-  const fanoutSeqRef = useRef<number | null>(null);
+  const fanoutSeqRef = useRef<FanoutSeqState>({ last: null });
 
   useEffect(() => {
     aliveRef.current = true;
@@ -374,7 +382,7 @@ export function useTranslationSocket({ isProducer = false }: { isProducer?: bool
         // Reset fanout dedup ref on reconnect — a new backend instance may
         // start a fresh Redis INCR counter (per-room TTL is 24h; harmless
         // to reset here regardless).
-        fanoutSeqRef.current = null;
+        resetFanoutSeqState(fanoutSeqRef.current);
         startHeartbeat(ws)
         try {
           const payload: Record<string, string> = { type: 'consumer_join', role: isProducer ? 'host' : 'listener' };
@@ -481,12 +489,11 @@ export function useTranslationSocket({ isProducer = false }: { isProducer?: bool
         // messages without `_rseq` (Redis off, or legacy fallback broadcasts)
         // fall through unchanged.
         if (typeof raw._rseq === 'number') {
-          const last = fanoutSeqRef.current;
-          if (last !== null && raw._rseq <= last) {
-            d('ws', 'dropping duplicate fanout seq', { rseq: raw._rseq, last });
+          const prevLast = fanoutSeqRef.current.last;
+          if (!shouldAcceptFanoutMessage(fanoutSeqRef.current, raw._rseq)) {
+            d('ws', 'dropping duplicate fanout seq', { rseq: raw._rseq, last: prevLast });
             return;
           }
-          fanoutSeqRef.current = raw._rseq;
         }
 
         // Shape 3: { mode: 'live'|'pre'|'realtime', text, seq?, src?, tgt? }

@@ -78,16 +78,29 @@ def _config(
             # repair would mask broadcast-path regressions. T3 tests
             # the primary broadcast path specifically.
             "ROOM_RECONCILER_ENABLED": "0",
-            # Bounded timeouts so an in-outage retry does not stall
-            # the test.
-            "REDIS_COMMAND_TIMEOUT_SEC": "1",
-            "REDIS_CONNECT_TIMEOUT_SEC": "1",
         },
     )
 
 
 def _translation_marker(name: str) -> str:
     return f"[stub-translated] {name}"
+
+
+async def _wait_for_reconnect(backend: BackendProcess, *, timeout: float = 20.0) -> None:
+    """Poll the backend's captured logs for the pubsub reconnect
+    success marker (see test_f27_redis_startup_recovery.py). Raises
+    AssertionError on timeout so the test fails loudly rather than
+    silently proceeding against a still-dark Redis."""
+    marker = "redis pubsub reconnected"
+    deadline = asyncio.get_running_loop().time() + timeout
+    while asyncio.get_running_loop().time() < deadline:
+        if marker in backend.logs():
+            return
+        await asyncio.sleep(0.5)
+    raise AssertionError(
+        f"Backend {backend!r} did not log {marker!r} within {timeout} s; "
+        "reconnect did not occur."
+    )
 
 
 async def _push_and_wait(
@@ -156,20 +169,23 @@ async def _run_t3a(admin_store, redis_outage_proxies):
         backend.wait_ready(timeout=45.0)
         start_room(admin_store, org_id=org_id, service_key=service_key, room_id=room_id)
 
+        # Host-first attach, mirroring F-26/F-27's working pattern.
+        host_client = HostClient(
+            backend.ws_url, org_id=org_id, room_id=room_id,
+            service_key=service_key, church_slug=slug, host_token=HOST_TOKEN,
+        )
+        await host_client.connect()
+        await deepgram_stub.wait_for_client_count(1, timeout=15.0)
+
         listener = ListenerClient(
             backend.ws_url, org_id=org_id, room_id=room_id,
             service_key=service_key, church_slug=slug,
         )
         await listener.connect()
         await listener.wait_for_frame(
-            lambda m: m.get("type") == "JOINED", timeout=15.0,
+            lambda m: m.get("type") == "JOINED" and m.get("roomId") == room_id,
+            timeout=15.0,
         )
-        host_client = HostClient(
-            backend.ws_url, org_id=org_id, room_id=room_id,
-            service_key=service_key, church_slug=slug, host_token=HOST_TOKEN,
-        )
-        await host_client.connect()
-        await deepgram_stub.wait_for_client(timeout=15.0)
 
         # Pre-outage baseline
         await _push_and_wait(deepgram_stub, "pre", listener)
@@ -186,9 +202,10 @@ async def _run_t3a(admin_store, redis_outage_proxies):
             marker = f"mid-{i}"
             await _push_and_wait(deepgram_stub, marker, listener, timeout=20.0)
 
-        # Re-enable Redis
+        # Re-enable Redis and wait for the backend to log the
+        # reconnect marker. See T5 for provenance of this marker.
         await asyncio.to_thread(proxy.set_enabled, True)
-        await asyncio.sleep(2.0)
+        await _wait_for_reconnect(backend)
 
         # Post-recovery broadcast
         await _push_and_wait(deepgram_stub, "post", listener)
@@ -265,6 +282,13 @@ async def _run_t3b(admin_store, redis_outage_proxies):
         backend_b.start()
         backend_b.wait_ready(timeout=45.0)
 
+        # Host-first on A (mirrors F-26/F-27).
+        host_client = HostClient(
+            backend_a.ws_url, org_id=org_id, room_id=room_id,
+            service_key=service_key, church_slug=slug, host_token=HOST_TOKEN,
+        )
+        await host_client.connect()
+        await deepgram_stub.wait_for_client_count(1, timeout=15.0)
         # Listener on B
         listener_b = ListenerClient(
             backend_b.ws_url, org_id=org_id, room_id=room_id,
@@ -272,15 +296,9 @@ async def _run_t3b(admin_store, redis_outage_proxies):
         )
         await listener_b.connect()
         await listener_b.wait_for_frame(
-            lambda m: m.get("type") == "JOINED", timeout=15.0,
+            lambda m: m.get("type") == "JOINED" and m.get("roomId") == room_id,
+            timeout=15.0,
         )
-        # Host on A
-        host_client = HostClient(
-            backend_a.ws_url, org_id=org_id, room_id=room_id,
-            service_key=service_key, church_slug=slug, host_token=HOST_TOKEN,
-        )
-        await host_client.connect()
-        await deepgram_stub.wait_for_client(timeout=15.0)
 
         # Pre-outage cross-instance delivery baseline
         await _push_and_wait(deepgram_stub, "cross-pre", listener_b, timeout=20.0)
@@ -290,11 +308,15 @@ async def _run_t3b(admin_store, redis_outage_proxies):
         await asyncio.to_thread(proxy_b.set_enabled, False)
         await asyncio.sleep(2.0)
 
-        # Re-enable both proxies
+        # Re-enable both proxies and wait for each backend's reader
+        # loop to log the reconnect marker.
         await asyncio.to_thread(proxy_a.set_enabled, True)
         await asyncio.to_thread(proxy_b.set_enabled, True)
-        # Give both backends time to reconnect + bulk resubscribe
-        await asyncio.sleep(6.0)
+        await _wait_for_reconnect(backend_a)
+        await _wait_for_reconnect(backend_b)
+        # After reconnect, the bulk-resubscribe fires asynchronously —
+        # give it a beat to ensure the subscription is in place.
+        await asyncio.sleep(1.0)
 
         # Post-recovery cross-instance delivery
         await _push_and_wait(deepgram_stub, "cross-post", listener_b, timeout=25.0)
