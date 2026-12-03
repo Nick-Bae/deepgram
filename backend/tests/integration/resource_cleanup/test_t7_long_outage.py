@@ -1,14 +1,12 @@
-"""T7 — 5-minute Redis outage. Long-running, enabled by default so
-the §6 "once short-outage tests pass" step runs it; mark
-`pytest.mark.slow` so CI can gate it off a flag. Same choreography
-as T3a but the proxy is dark for 5 minutes. Validates:
-  - local same-instance delivery continues through the whole
-    outage window
-  - Redis reconnect still succeeds afterwards within the standard
-    20-second window
-  - post-recovery cross-instance would also work; here we only
-    assert same-instance for a one-backend topology to keep
-    runtime bounded.
+"""T7 — 5-minute Redis outage. Same-instance topology. Validates:
+  - local delivery continues through the WHOLE 300-second outage
+    window (asserted via monotonic time)
+  - the actual outage duration is >= OUTAGE_SECONDS (300 s); this
+    guards against drift between the intended outage length and
+    checkpoint pacing
+  - Redis reconnect succeeds after the outage within the
+    capped-backoff window (observed, not merely polled)
+  - post-recovery delivery works
 """
 from __future__ import annotations
 
@@ -118,21 +116,43 @@ async def _run_t7(admin_store, redis_outage_proxies):
         await deepgram_stub.send_transcript(f"안녕하세요 {pre}", is_final=True)
         await listener.wait_for_frame(_marker_predicate(pre), timeout=20.0)
 
-        # Begin 5-minute outage.
+        loop = asyncio.get_running_loop()
+        # Begin OUTAGE_SECONDS-long outage.
         await asyncio.to_thread(proxy.set_enabled, False)
+        outage_start = loop.time()
 
-        # Every minute during the outage, send one transcript and
-        # verify local delivery continues. 5 checks across 5 minutes.
+        # Six checkpoints, one every 60 s, aligned to the outage
+        # start so send-and-wait latency does NOT shorten the outage.
+        # Six checkpoints at T = 60, 120, 180, 240, 300 s (final sits
+        # AT the 300 s boundary so we only re-enable the proxy AFTER
+        # the full 300 s have elapsed).
         for i in range(5):
+            target_t = outage_start + (i + 1) * 60.0
+            now = loop.time()
+            if now < target_t:
+                await asyncio.sleep(target_t - now)
             m = _mk_marker(f"out{i}")
             await deepgram_stub.send_transcript(f"안녕하세요 {m}", is_final=True)
             await listener.wait_for_frame(_marker_predicate(m), timeout=25.0)
-            if i < 4:
-                await asyncio.sleep(55.0)  # pace the remaining checks across 5 min
+
+        # Hard duration assertion before ending the outage.
+        outage_elapsed = loop.time() - outage_start
+        assert outage_elapsed >= OUTAGE_SECONDS, (
+            f"intended outage was {OUTAGE_SECONDS} s; actually only "
+            f"{outage_elapsed:.1f} s elapsed before proxy re-enable — "
+            "test does not demonstrate a 5-minute outage"
+        )
 
         # Re-enable Redis and verify reconnect + a post-recovery event.
+        reconnect_requested_at = loop.time()
         await asyncio.to_thread(proxy.set_enabled, True)
         await _wait_for_reconnect(backend)
+        reconnect_observed_at = loop.time()
+        print(
+            f"\n[T7] outage_duration_s={outage_elapsed:.1f} "
+            f"reconnect_latency_s={reconnect_observed_at - reconnect_requested_at:.1f}",
+            flush=True,
+        )
 
         post = _mk_marker("postoutage")
         await deepgram_stub.send_transcript(f"안녕하세요 {post}", is_final=True)

@@ -568,23 +568,25 @@ class ConnectionManager:
                     f"msg_type={_msg_type(message)}) — message dropped, not fanned out",
                 )
             return
-        # S6 event-ID stamp: give every genuinely new broadcast event a
-        # unique, opaque `_rid`. Stamping happens HERE — the one site that
-        # fans a logical event out to local + Redis — so both delivery
-        # paths observe the same ID and the frontend can dedup on it.
-        # Caller's original dict is NOT mutated: we work on a shallow copy.
-        # If the caller pre-stamped `_rid` (e.g. an internal retry that
-        # wants idempotent dedup), we preserve it — a legitimate ID is
-        # intrinsically unforgeable in practice and will not match any
-        # previous `_rid` by accident. We do not accept `_rid` from
-        # untrusted external input: `broadcast_room` is called only from
-        # backend code; see call-site review in the Phase 6c report §3.
+        # S6 event-ID stamp: give every broadcast event a fresh,
+        # server-generated opaque `_rid`. Stamping happens HERE — the
+        # one site that fans a logical event out to local + Redis —
+        # so both delivery paths observe the same ID and the frontend
+        # can dedup on it. Caller's original dict is NOT mutated: we
+        # work on a shallow copy.
+        #
+        # ALWAYS-OVERWRITE: a previously-considered design preserved
+        # a caller-supplied `_rid` so a future retry/republish could
+        # ride on it. Call-site audit (Phase-6d §4) showed no current
+        # retry/republish mechanism uses this, and no broadcast_room
+        # caller forwards a WebSocket-received dict. Preserving a
+        # pre-stamped `_rid` adds a latent risk (a future caller
+        # could accidentally propagate a client-controlled value)
+        # with no present benefit. We overwrite unconditionally.
         stamped = message
         if isinstance(message, dict):
             stamped = dict(message)
-            existing_rid = stamped.get("_rid")
-            if not isinstance(existing_rid, str) or not existing_rid:
-                stamped["_rid"] = uuid.uuid4().hex
+            stamped["_rid"] = uuid.uuid4().hex
         if pubsub.enabled and pubsub.connected:
             # Deliver locally + publish for other instances, concurrently.
             # publish_room works on a copy of `stamped`, so the local

@@ -92,16 +92,21 @@ class RidStampingTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(len(self.ws.sent), 1)
         self.assertIn("_rid", self.ws.sent[0])
 
-    async def test_caller_provided_rid_is_preserved(self) -> None:
+    async def test_caller_pre_stamped_rid_is_overwritten(self) -> None:
+        """Design: always-overwrite. A caller-supplied `_rid` (even a
+        plausible one) is replaced with a fresh server-generated
+        UUID. Prevents accidental propagation of client-influenced
+        identifiers through any future caller path."""
         orig = {"type": "translation", "_rid": "caller-supplied-id"}
         await self.manager.broadcast_room("ark", "s1", orig)
         await asyncio.sleep(0.01)
-        self.assertEqual(self.ws.sent[0]["_rid"], "caller-supplied-id")
+        delivered_rid = self.ws.sent[0]["_rid"]
+        self.assertNotEqual(delivered_rid, "caller-supplied-id")
+        self.assertTrue(_UUID_HEX.match(delivered_rid))
 
     async def test_invalid_pre_stamp_is_replaced(self) -> None:
-        """Non-string / empty `_rid` is not a valid identifier and
-        must be overwritten with a fresh UUID so downstream dedup
-        has a usable key."""
+        """Empty / non-string `_rid` is also overwritten. Same
+        contract as any other pre-stamp."""
         orig = {"type": "translation", "_rid": ""}
         await self.manager.broadcast_room("ark", "s1", orig)
         await asyncio.sleep(0.01)

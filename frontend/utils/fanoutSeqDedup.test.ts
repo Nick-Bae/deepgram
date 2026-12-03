@@ -11,6 +11,7 @@ import { test } from 'node:test';
 import assert from 'node:assert/strict';
 import {
   DEFAULT_RID_CAP,
+  MAX_RID_LENGTH,
   classifyRid,
   createFanoutSeqState,
   createRidDedup,
@@ -116,6 +117,27 @@ test('rid: reset clears the set', () => {
 
 test('rid: default cap is 3000', () => {
   assert.equal(DEFAULT_RID_CAP, 3000);
+});
+
+test('rid: id longer than MAX_RID_LENGTH is treated as absent (fallback)', () => {
+  const s = createRidDedup();
+  const longId = 'x'.repeat(MAX_RID_LENGTH + 1);
+  // Must NOT consume capacity.
+  assert.equal(shouldAcceptRid(s, longId), true);
+  assert.equal(s.ids.size, 0,
+    'over-length rid must not be stored — bounded memory requirement');
+  assert.equal(classifyRid(s, longId), 'fallback');
+});
+
+test('rid: id exactly at MAX_RID_LENGTH is accepted', () => {
+  const s = createRidDedup();
+  const boundary = 'y'.repeat(MAX_RID_LENGTH);
+  assert.equal(shouldAcceptRid(s, boundary), true);
+  assert.equal(s.ids.size, 1);
+});
+
+test('rid: constants exported — MAX_RID_LENGTH, DEFAULT_RID_CAP', () => {
+  assert.equal(MAX_RID_LENGTH, 128);
 });
 
 // ---------------------------------------------------------------
@@ -259,6 +281,22 @@ test('S6: message with no _rid and no _rseq → accepted (local delivery / displ
   const rid = createRidDedup();
   const seq = createFanoutSeqState();
   assert.equal(hookDecide(rid, seq, { type: 'display_config', speed: 1.0 }), 'accept');
+});
+
+// A stale terminal from a prior room session (type STATUS,
+// roomStatus=ended) would still arrive with a fresh server-generated
+// `_rid`, so the fanout dedup will NOT drop it. Stale-session
+// protection is the lifecycle layer's responsibility — not this
+// module's. This test documents that scope boundary so a future
+// change doesn't mistakenly try to layer session-identity attestation
+// onto the fanout dedup.
+test('scope: fanout dedup does NOT attest session identity (stale terminal passes dedup)', () => {
+  const rid = createRidDedup();
+  const seq = createFanoutSeqState();
+  const r = classifyRid(rid, 'stale-session-A-terminal-rid');
+  assert.equal(r, 'accept-rid',
+    'a fanout dedup decision cannot determine whether a terminal belongs ' +
+    'to the current session — downstream lifecycle validation must.');
 });
 
 test('S6: legitimate cross-segment text repetition remains accepted', () => {

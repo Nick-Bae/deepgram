@@ -71,6 +71,13 @@ export type RidDedupState = {
 
 export const DEFAULT_RID_CAP = 3000;
 
+// Longest `_rid` the frontend will trust. The server generates
+// `uuid.uuid4().hex` → 32 characters. 128 is 4× headroom and
+// still bounds malicious / mixed-revision payloads to a known-small
+// per-entry size. A `_rid` longer than this is treated as absent
+// (fallback to legacy `_rseq` path).
+export const MAX_RID_LENGTH = 128;
+
 export const createRidDedup = (cap: number = DEFAULT_RID_CAP): RidDedupState => ({
   ids: new Set<string>(),
   cap: Math.max(1, Math.floor(cap)),
@@ -79,6 +86,9 @@ export const createRidDedup = (cap: number = DEFAULT_RID_CAP): RidDedupState => 
 export const resetRidDedup = (state: RidDedupState): void => {
   state.ids.clear();
 };
+
+const _validRid = (rid: unknown): rid is string =>
+  typeof rid === 'string' && rid.length > 0 && rid.length <= MAX_RID_LENGTH;
 
 /**
  * Returns true to ACCEPT the message (and record its `_rid`), false
@@ -97,7 +107,7 @@ export const shouldAcceptRid = (
   state: RidDedupState,
   rid: unknown,
 ): boolean => {
-  if (typeof rid !== 'string' || rid.length === 0) {
+  if (!_validRid(rid)) {
     // Not an S6 id — caller decides whether to fall back to `_rseq`.
     return true;
   }
@@ -128,7 +138,7 @@ export const classifyRid = (
   state: RidDedupState,
   rid: unknown,
 ): RidDecision => {
-  if (typeof rid !== 'string' || rid.length === 0) return 'fallback';
+  if (!_validRid(rid)) return 'fallback';
   if (state.ids.has(rid)) return 'drop-rid';
   state.ids.add(rid);
   if (state.ids.size > state.cap) {
