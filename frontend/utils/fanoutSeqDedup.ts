@@ -1,39 +1,54 @@
-// Pure extraction of the fanout `_rseq` dedup logic from
-// useTranslationSocket.ts. The behavior is BYTE-IDENTICAL to the
-// inline block that used to live at the two sites marked in the
-// hook (declaration + onopen reset + onmessage check). This file
-// exists so the dedup can be exercised directly by regression tests
-// without React / jsdom / mock-WebSocket machinery.
+// Fanout-layer deduplication for messages arriving on the listener
+// WebSocket. The hook calls these functions on every incoming frame.
 //
-// DO NOT CHANGE BEHAVIOR IN THIS FILE without a paired change to the
-// hook callsite. The known dedup defect (silent drop after a Redis
-// seq-counter reset, including terminal roomStatus=ended) lives
-// HERE — it will be fixed by a separate, approved change.
+// Two tiers:
+//
+//   1. `_rid` dedup (S6, preferred). Every broadcast event is stamped
+//      with an opaque, globally-unique `_rid` at the backend fanout
+//      boundary (ConnectionManager.broadcast_room). The frontend keeps
+//      a bounded, insertion-ordered Set of recently seen IDs. A seen
+//      ID means a duplicate (local + cross-instance delivery of the
+//      same event); an unseen ID means a fresh event, accepted and
+//      recorded.
+//
+//      LIMITATION: duplicate suppression is bounded by the retention
+//      window (default 3,000 IDs ≈ 5 minutes of continuous speech at
+//      10 broadcasts/sec). A duplicate arriving after its ID has been
+//      evicted will be accepted a second time. This is acceptable
+//      because the fanout's actual delivery latency is on the order
+//      of milliseconds and in-flight duplicates exist only within a
+//      Redis-roundtrip window.
+//
+//      SCOPE: an unseen `_rid` establishes event identity for
+//      duplicate suppression ONLY. It does NOT establish that the
+//      message belongs to the current room session, and existing
+//      stale-session and lifecycle validation elsewhere in the hook
+//      must remain intact.
+//
+//   2. `_rseq` HWM dedup (legacy, retained for backward compatibility).
+//      Used when a message has no `_rid` — i.e. produced by an older
+//      backend revision during a mixed-revision deploy. Mirrors the
+//      exact drop condition the hook shipped before S6: any `_rseq`
+//      less than or equal to the last-seen value is a duplicate.
+//      This path carries the known reset-and-terminal defects; it is
+//      kept because removing it would break mixed-revision
+//      compatibility. Remove in a future stage, after fleet-wide S6
+//      adoption.
+//
+// Messages carrying neither `_rid` nor `_rseq` are accepted (local
+// delivery below pubsub, or a legacy synthesis path).
 
 export type FanoutSeqState = { last: number | null };
 
 export const createFanoutSeqState = (): FanoutSeqState => ({ last: null });
 
-/** Mirrors the onopen path (used to be `fanoutSeqRef.current = null`). */
 export const resetFanoutSeqState = (state: FanoutSeqState): void => {
   state.last = null;
 };
 
 /**
- * Decide whether a message carrying `_rseq` should be accepted by
- * the frontend. Mirrors the shipped inline block (useTranslationSocket.ts
- * check `if (last !== null && raw._rseq <= last) return;`): any
- * `_rseq` lower than or equal to the state's `last` value is treated
- * as a duplicate; any strictly greater `_rseq` advances `last`.
- *
- * A message whose `_rseq` is not a number is NOT this function's
- * concern — the hook checks `typeof raw._rseq === 'number'` first
- * and never calls this on non-numeric values. The function still
- * tolerates non-numeric input by accepting it, so a future caller
- * that drops that guard does not accidentally invert the semantics.
- *
- * Returns true if the message should be accepted (and advances
- * `last`); false if it should be dropped.
+ * Legacy `_rseq` HWM dedup. Byte-equivalent to the pre-S6 shipped
+ * logic. Returns true to accept + advance HWM; false to drop.
  */
 export const shouldAcceptFanoutMessage = (
   state: FanoutSeqState,
@@ -43,4 +58,83 @@ export const shouldAcceptFanoutMessage = (
   if (state.last !== null && rseq <= state.last) return false;
   state.last = rseq;
   return true;
+};
+
+// ---------------------------------------------------------------
+// S6 — `_rid` dedup with bounded insertion-ordered Set.
+// ---------------------------------------------------------------
+
+export type RidDedupState = {
+  readonly ids: Set<string>;
+  cap: number;
+};
+
+export const DEFAULT_RID_CAP = 3000;
+
+export const createRidDedup = (cap: number = DEFAULT_RID_CAP): RidDedupState => ({
+  ids: new Set<string>(),
+  cap: Math.max(1, Math.floor(cap)),
+});
+
+export const resetRidDedup = (state: RidDedupState): void => {
+  state.ids.clear();
+};
+
+/**
+ * Returns true to ACCEPT the message (and record its `_rid`), false
+ * to DROP it as a duplicate. Non-string or empty `_rid` values are
+ * treated as absent and ACCEPTED (the caller's responsibility to
+ * pass through to the legacy `_rseq` path).
+ *
+ * Insertion-ordered Set. `Set` iteration order is insertion order in
+ * ES2015+, so when the Set exceeds `cap` we evict the oldest entry
+ * (first iteration result). O(1) amortized per call.
+ *
+ * Bounded: a malformed or adversarial stream that keeps producing
+ * new `_rid` values cannot grow memory beyond `cap` entries.
+ */
+export const shouldAcceptRid = (
+  state: RidDedupState,
+  rid: unknown,
+): boolean => {
+  if (typeof rid !== 'string' || rid.length === 0) {
+    // Not an S6 id — caller decides whether to fall back to `_rseq`.
+    return true;
+  }
+  if (state.ids.has(rid)) return false;
+  state.ids.add(rid);
+  if (state.ids.size > state.cap) {
+    // Evict the oldest. `Set.values()` iterates in insertion order;
+    // `next()` returns the first inserted value still present.
+    const iter = state.ids.values();
+    const first = iter.next();
+    if (!first.done) state.ids.delete(first.value);
+  }
+  return true;
+};
+
+/**
+ * Convenience: did a given _rid-bearing message get accepted? Returns
+ * - 'accept-rid'   — had a valid `_rid`, first time seen
+ * - 'drop-rid'     — had a valid `_rid`, previously seen
+ * - 'fallback'     — no valid `_rid`; caller should use legacy path
+ *
+ * The hook can switch on this return value to choose whether to run
+ * the legacy `_rseq` check.
+ */
+export type RidDecision = 'accept-rid' | 'drop-rid' | 'fallback';
+
+export const classifyRid = (
+  state: RidDedupState,
+  rid: unknown,
+): RidDecision => {
+  if (typeof rid !== 'string' || rid.length === 0) return 'fallback';
+  if (state.ids.has(rid)) return 'drop-rid';
+  state.ids.add(rid);
+  if (state.ids.size > state.cap) {
+    const iter = state.ids.values();
+    const first = iter.next();
+    if (!first.done) state.ids.delete(first.value);
+  }
+  return 'accept-rid';
 };

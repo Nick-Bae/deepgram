@@ -6,7 +6,11 @@ import { WS_URL } from './urls';
 import { d } from './debug';
 import {
   type FanoutSeqState,
+  type RidDedupState,
+  classifyRid,
+  createRidDedup,
   resetFanoutSeqState,
+  resetRidDedup,
   shouldAcceptFanoutMessage,
 } from './fanoutSeqDedup';
 import type { StreamContext } from './streamContext';
@@ -181,6 +185,10 @@ export function useTranslationSocket({ isProducer = false }: { isProducer?: bool
   // Cheap to run under `--max-instances=1` too (backend still stamps `_rseq`), so
   // this ships before the Cloud Run bump.
   const fanoutSeqRef = useRef<FanoutSeqState>({ last: null });
+  // S6 — bounded `_rid` dedup set. Preferred over the legacy `_rseq`
+  // HWM when a message carries `_rid` (new-revision backend). Cap is
+  // 3000 entries ≈ 5 minutes of continuous speech at 10 broadcasts/sec.
+  const fanoutRidRef = useRef<RidDedupState>(createRidDedup());
 
   useEffect(() => {
     aliveRef.current = true;
@@ -379,10 +387,16 @@ export function useTranslationSocket({ isProducer = false }: { isProducer?: bool
         // `onmessage` confirm the handshake succeeded. Reset moved below.
         // reset local seq on a fresh connection so effects re-run on first message
         seqRef.current = 0;
-        // Reset fanout dedup ref on reconnect — a new backend instance may
-        // start a fresh Redis INCR counter (per-room TTL is 24h; harmless
-        // to reset here regardless).
+        // Reset fanout dedup state on reconnect. Both tiers:
+        //   - legacy `_rseq` HWM (a new backend instance may start a
+        //     fresh Redis INCR counter)
+        //   - S6 `_rid` set (events from the previous session are no
+        //     longer relevant; the retention window is a fresh start)
+        // Other caption / session state (seqRef, sessionGenRef,
+        // TranslationBox history) is NOT reset here — that remains
+        // owned by the session lifecycle it already follows.
         resetFanoutSeqState(fanoutSeqRef.current);
+        resetRidDedup(fanoutRidRef.current);
         startHeartbeat(ws)
         try {
           const payload: Record<string, string> = { type: 'consumer_join', role: isProducer ? 'host' : 'listener' };
@@ -488,7 +502,19 @@ export function useTranslationSocket({ isProducer = false }: { isProducer?: bool
         // stamped when Redis pubsub is enabled and connected on the backend;
         // messages without `_rseq` (Redis off, or legacy fallback broadcasts)
         // fall through unchanged.
-        if (typeof raw._rseq === 'number') {
+        // S6 — prefer `_rid` dedup when the backend stamped it.
+        // Fall back to the legacy `_rseq` HWM when only that field
+        // is present (older-revision backend, mixed-revision deploy
+        // window). This dedup is scoped to the fanout layer only —
+        // it decides duplicate-event rejection and does NOT by itself
+        // vouch that a message belongs to the current room session;
+        // downstream caption/session lifecycle validation remains.
+        const ridDecision = classifyRid(fanoutRidRef.current, raw._rid);
+        if (ridDecision === 'drop-rid') {
+          d('ws', 'dropping duplicate fanout rid', { rid: raw._rid });
+          return;
+        }
+        if (ridDecision === 'fallback' && typeof raw._rseq === 'number') {
           const prevLast = fanoutSeqRef.current.last;
           if (!shouldAcceptFanoutMessage(fanoutSeqRef.current, raw._rseq)) {
             d('ws', 'dropping duplicate fanout seq', { rseq: raw._rseq, last: prevLast });
