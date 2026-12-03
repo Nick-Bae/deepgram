@@ -3,6 +3,7 @@ from __future__ import annotations
 
 import asyncio
 import time
+import uuid
 from typing import Callable, Dict, List, Optional, Set, Tuple
 
 from fastapi import WebSocket
@@ -567,16 +568,36 @@ class ConnectionManager:
                     f"msg_type={_msg_type(message)}) — message dropped, not fanned out",
                 )
             return
+        # S6 event-ID stamp: give every broadcast event a fresh,
+        # server-generated opaque `_rid`. Stamping happens HERE — the
+        # one site that fans a logical event out to local + Redis —
+        # so both delivery paths observe the same ID and the frontend
+        # can dedup on it. Caller's original dict is NOT mutated: we
+        # work on a shallow copy.
+        #
+        # ALWAYS-OVERWRITE: a previously-considered design preserved
+        # a caller-supplied `_rid` so a future retry/republish could
+        # ride on it. Call-site audit (Phase-6d §4) showed no current
+        # retry/republish mechanism uses this, and no broadcast_room
+        # caller forwards a WebSocket-received dict. Preserving a
+        # pre-stamped `_rid` adds a latent risk (a future caller
+        # could accidentally propagate a client-controlled value)
+        # with no present benefit. We overwrite unconditionally.
+        stamped = message
+        if isinstance(message, dict):
+            stamped = dict(message)
+            stamped["_rid"] = uuid.uuid4().hex
         if pubsub.enabled and pubsub.connected:
             # Deliver locally + publish for other instances, concurrently.
-            # publish_room works on a copy of `message`, so the local delivery
-            # can't race with `_rseq` stamping.
+            # publish_room works on a copy of `stamped`, so the local
+            # delivery can't race with `_rseq` stamping. Both paths see
+            # the same `_rid`.
             await asyncio.gather(
-                self._broadcast_local_room(key[0], key[1], message),
-                pubsub.publish_room(key[0], key[1], message),
+                self._broadcast_local_room(key[0], key[1], stamped),
+                pubsub.publish_room(key[0], key[1], stamped),
             )
             return
-        await self._broadcast_local_room(key[0], key[1], message)
+        await self._broadcast_local_room(key[0], key[1], stamped)
 
     async def _broadcast_local_room(self, org_id: str, room_id: str, message: dict) -> None:
         key: RoomKey = (org_id, room_id)
