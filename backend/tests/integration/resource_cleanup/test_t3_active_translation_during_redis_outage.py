@@ -28,6 +28,15 @@ from __future__ import annotations
 import asyncio
 import uuid
 
+
+# The OpenAI stub's marker extractor (harness/openai_stub.py:_MARKER_RE)
+# requires `<lowercase-prefix>-<hex4+>` and nothing adjacent — otherwise
+# it returns the literal "[stub-translated]" without a marker, and the
+# per-event predicate cannot distinguish events. Use UUIDs so the
+# predicate can tell pre / mid / post apart.
+def _mk_marker(prefix: str) -> str:
+    return f"{prefix}-{uuid.uuid4().hex[:8]}"
+
 from .conftest import (
     FIRESTORE_EMULATOR_HOST,
     GCP_PROJECT,
@@ -188,7 +197,7 @@ async def _run_t3a(admin_store, redis_outage_proxies):
         )
 
         # Pre-outage baseline
-        await _push_and_wait(deepgram_stub, "pre", listener)
+        await _push_and_wait(deepgram_stub, _mk_marker("pre"), listener)
 
         # Disable Redis proxy — simulate Memorystore unavailable.
         await asyncio.to_thread(proxy.set_enabled, False)
@@ -199,8 +208,7 @@ async def _run_t3a(admin_store, redis_outage_proxies):
         # so `broadcast_room` takes the else branch
         # (socket_manager.py:575) and local-delivers without `_rseq`.
         for i in range(3):
-            marker = f"mid-{i}"
-            await _push_and_wait(deepgram_stub, marker, listener, timeout=20.0)
+            await _push_and_wait(deepgram_stub, _mk_marker(f"mid{i}"), listener, timeout=20.0)
 
         # Re-enable Redis and wait for the backend to log the
         # reconnect marker. See T5 for provenance of this marker.
@@ -208,7 +216,7 @@ async def _run_t3a(admin_store, redis_outage_proxies):
         await _wait_for_reconnect(backend)
 
         # Post-recovery broadcast
-        await _push_and_wait(deepgram_stub, "post", listener)
+        await _push_and_wait(deepgram_stub, _mk_marker("post"), listener)
     finally:
         try:
             await asyncio.to_thread(proxy.set_enabled, True)
@@ -301,7 +309,7 @@ async def _run_t3b(admin_store, redis_outage_proxies):
         )
 
         # Pre-outage cross-instance delivery baseline
-        await _push_and_wait(deepgram_stub, "cross-pre", listener_b, timeout=20.0)
+        await _push_and_wait(deepgram_stub, _mk_marker("crosspre"), listener_b, timeout=20.0)
 
         # Drop both proxies to break cross-instance fanout both ways
         await asyncio.to_thread(proxy_a.set_enabled, False)
@@ -319,7 +327,7 @@ async def _run_t3b(admin_store, redis_outage_proxies):
         await asyncio.sleep(1.0)
 
         # Post-recovery cross-instance delivery
-        await _push_and_wait(deepgram_stub, "cross-post", listener_b, timeout=25.0)
+        await _push_and_wait(deepgram_stub, _mk_marker("crosspost"), listener_b, timeout=25.0)
     finally:
         for p in (proxy_a, proxy_b):
             try:
