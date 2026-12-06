@@ -4,6 +4,7 @@ import {
   admitImmediateCaption,
   composeDisplayLines,
   isGeminiFinal,
+  isReviewedPreviewDualEmission,
   hasStrongSentenceEnding,
   joinCaptionContinuation,
   normalizeTranslationMessage,
@@ -303,4 +304,68 @@ test("seq-aware dedup: cross-segment textual repetition (different seq, same tex
 test("seq-aware dedup: a truly new sentence (no prior entry at any seq) passes", () => {
   const displayed: CaptionEntry[] = [entry(2, 2001, S008_SENT2)];
   assert.equal(wouldSuppress(displayed, 2003, "Keep that question in mind."), false);
+});
+
+test("dual-emission dedup: identical reviewed preview with same seq arriving back-to-back is caught", () => {
+  const now = 1000;
+  // First delivery: no prior entry → no suppression.
+  assert.equal(
+    isReviewedPreviewDualEmission("as the boat filled with water", 5, undefined, now, 45000),
+    false,
+  );
+  // Second delivery (legacy shape of the same publish) 2ms later → suppressed.
+  assert.equal(
+    isReviewedPreviewDualEmission(
+      "as the boat filled with water", 5,
+      { seenAt: now, seq: 5 },
+      now + 2, 45000,
+    ),
+    true,
+  );
+});
+
+test("dual-emission dedup: same text in a later segment (different seq) is NOT suppressed", () => {
+  const now = 2000;
+  // Pastor genuinely repeats the sentence later; new seq.
+  assert.equal(
+    isReviewedPreviewDualEmission(
+      "do you remember the storm", 12,
+      { seenAt: now - 1000, seq: 4 },
+      now, 45000,
+    ),
+    false,
+  );
+});
+
+test("dual-emission dedup: outside the window, same seq is NOT suppressed", () => {
+  const now = 100000;
+  // seenAt is 50s ago — past 45s window.
+  assert.equal(
+    isReviewedPreviewDualEmission(
+      "yet jesus was asleep in the boat", 7,
+      { seenAt: now - 50000, seq: 7 },
+      now, 45000,
+    ),
+    false,
+  );
+});
+
+test("dual-emission dedup: seq=null (no identity available) never suppresses", () => {
+  const now = 3000;
+  assert.equal(
+    isReviewedPreviewDualEmission(
+      "when they woke him", null,
+      { seenAt: now, seq: null },
+      now, 45000,
+    ),
+    false,
+  );
+});
+
+test("dual-emission dedup: empty/null text never suppresses", () => {
+  const now = 4000;
+  assert.equal(
+    isReviewedPreviewDualEmission("", 5, { seenAt: now, seq: 5 }, now, 45000),
+    false,
+  );
 });

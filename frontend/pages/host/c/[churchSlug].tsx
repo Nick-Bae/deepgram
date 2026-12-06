@@ -2865,6 +2865,7 @@ export default function HostChurchPage() {
                             <option value="deepgram">Deepgram + GPT</option>
                             <option value="openai-realtime-translate">OpenAI Realtime Translate</option>
                             <option value="gemini-live-translate">Gemini Live Translate</option>
+                            <option value="deepgram-plus-gemini">Deepgram+Gemini</option>
                           </select>
                         </label>
                         {hasUnsavedLanguagePair ? (

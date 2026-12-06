@@ -8,6 +8,7 @@ import {
   composeDisplayLines,
   isGeminiFinal,
   isGeminiTranslation,
+  isReviewedPreviewDualEmission,
   hasStrongSentenceEnding,
   joinCaptionContinuation,
   normalizeTranslationMessage,
@@ -580,13 +581,23 @@ export function useSubtitleSocket(explicitUrl?: string, opts: Options = {}) {
     geminiPreviewRef.current = null;
   }
 
-  function showReviewedPreview(text: string, utteranceId: string | null | undefined, receivedAt: number) {
+  function showReviewedPreview(
+    text: string,
+    utteranceId: string | null | undefined,
+    receivedAt: number,
+    seq: number | null = null,
+  ) {
     if (!text) return;
     const now = Date.now();
+    const normalized = normalizeDisplayText(text);
+    if (isReviewedPreviewDualEmission(
+      normalized, seq,
+      recentEnTextRef.current.get(normalized),
+      now, EN_DUPLICATE_SUPPRESS_MS,
+    )) return;
     const entry: DisplayEntry = { id: idCounterRef.current++, seq: null, text, addedAt: now };
     enDisplayRef.current = enDisplayRef.current.concat(entry).slice(-maxLines);
-    const normalized = normalizeDisplayText(text);
-    if (normalized) recentEnTextRef.current.set(normalized, { seenAt: now, seq: null });
+    if (normalized) recentEnTextRef.current.set(normalized, { seenAt: now, seq });
     displaceLiveGeminiPartialForReviewed();
     syncEnglishLines();
     setEnFinal(text);
@@ -596,7 +607,12 @@ export function useSubtitleSocket(explicitUrl?: string, opts: Options = {}) {
     postPipelineTrace(utteranceId, receivedAt, Date.now());
   }
 
-  function replaceReviewedPreview(text: string, utteranceId: string | null | undefined, receivedAt: number) {
+  function replaceReviewedPreview(
+    text: string,
+    utteranceId: string | null | undefined,
+    receivedAt: number,
+    seq: number | null = null,
+  ) {
     const shownAt = previewShownAtRef.current;
     const now = Date.now();
     // Dwell floor: server-side state machine already enforces this, but
@@ -605,21 +621,26 @@ export function useSubtitleSocket(explicitUrl?: string, opts: Options = {}) {
     const id = previewLineIdRef.current;
     if (id == null) {
       // No preview on screen — treat as a fresh preview.
-      showReviewedPreview(text, utteranceId, receivedAt);
+      showReviewedPreview(text, utteranceId, receivedAt, seq);
       return;
     }
     const idx = enDisplayRef.current.findIndex((e) => e.id === id);
     if (idx === -1) {
-      showReviewedPreview(text, utteranceId, receivedAt);
+      showReviewedPreview(text, utteranceId, receivedAt, seq);
       return;
     }
+    const normalized = normalizeDisplayText(text);
+    if (isReviewedPreviewDualEmission(
+      normalized, seq,
+      recentEnTextRef.current.get(normalized),
+      now, EN_DUPLICATE_SUPPRESS_MS,
+    )) return;
     const replacement: DisplayEntry = { id: idCounterRef.current++, seq: null, text, addedAt: now };
     enDisplayRef.current = enDisplayRef.current
       .slice(0, idx)
       .concat(replacement)
       .concat(enDisplayRef.current.slice(idx + 1));
-    const normalized = normalizeDisplayText(text);
-    if (normalized) recentEnTextRef.current.set(normalized, { seenAt: now, seq: null });
+    if (normalized) recentEnTextRef.current.set(normalized, { seenAt: now, seq });
     displaceLiveGeminiPartialForReviewed();
     syncEnglishLines();
     setEnFinal(text);
@@ -801,9 +822,9 @@ export function useSubtitleSocket(explicitUrl?: string, opts: Options = {}) {
                 const reviewedMeta = translation.meta as ReviewedMeta;
                 const utteranceId = typeof reviewedMeta.utterance_id === "string" ? reviewedMeta.utterance_id : null;
                 if (reviewedMeta.kind === "preview") {
-                  showReviewedPreview(translation.text.trim(), utteranceId, receivedAt);
+                  showReviewedPreview(translation.text.trim(), utteranceId, receivedAt, translation.seq);
                 } else if (reviewedMeta.kind === "preview_replace") {
-                  replaceReviewedPreview(translation.text.trim(), utteranceId, receivedAt);
+                  replaceReviewedPreview(translation.text.trim(), utteranceId, receivedAt, translation.seq);
                 } else if (reviewedMeta.kind === "preview_clear") {
                   clearReviewedPreview(utteranceId, receivedAt);
                 }

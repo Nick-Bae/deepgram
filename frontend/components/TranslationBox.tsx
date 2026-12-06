@@ -80,7 +80,7 @@ const TTS_PROVIDER_OPTIONS = [
 ] as const
 
 type TTSProvider = (typeof TTS_PROVIDER_OPTIONS)[number]['value']
-export type TranslationEngine = 'deepgram' | 'openai-realtime-translate' | 'gemini-live-translate'
+export type TranslationEngine = 'deepgram' | 'openai-realtime-translate' | 'gemini-live-translate' | 'deepgram-plus-gemini'
 type BroadcastIssueTone = 'warning' | 'critical'
 type BroadcastIssue = {
   id: string
@@ -306,7 +306,9 @@ export default function TranslationBox({
       ? 'OpenAI Realtime Translate'
       : translationEngine === 'gemini-live-translate'
         ? 'Gemini Live Translate'
-        : 'Deepgram + GPT'
+        : translationEngine === 'deepgram-plus-gemini'
+          ? 'Deepgram + Gemini (hybrid, local)'
+          : 'Deepgram + GPT'
   const startProducer = useCallback(async () => {
     const startWithOptions = dgStart as (options?: { sourceLang?: string; targetLang?: string; earlyCommit?: boolean; engine?: TranslationEngine }) => Promise<void>
     await startWithOptions({ sourceLang, targetLang, earlyCommit: earlyCommitEnabled, engine: translationEngine })

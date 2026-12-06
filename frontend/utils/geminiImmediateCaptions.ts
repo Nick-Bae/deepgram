@@ -28,6 +28,29 @@ export function hasStrongSentenceEnding(text: string): boolean {
   return /[.!?。？！][\s"'’”)]*$/.test(text.trim());
 }
 
+/**
+ * True when this reviewed-preview delivery is the dual-emission twin
+ * of one already displayed: publish_english emits every publication
+ * twice (new-shape + legacy-shape). The listener normalizes both and
+ * both pass isReviewedMeta, so showReviewedPreview would land twice
+ * without this check. Both shapes carry the same meta.seq — a
+ * seq-aware identity, not a text one, so a later segment that
+ * legitimately repeats the same sentence (different seq) passes.
+ */
+export function isReviewedPreviewDualEmission(
+  normalizedText: string | null | undefined,
+  seq: number | null,
+  lastSeen: { seenAt: number; seq: number | null } | undefined,
+  now: number,
+  windowMs: number,
+): boolean {
+  if (!normalizedText) return false;
+  if (seq === null) return false;
+  if (!lastSeen) return false;
+  if (now - lastSeen.seenAt >= windowMs) return false;
+  return lastSeen.seq === seq;
+}
+
 export type LivePartialOverlay = {
   seq: number;
   prefixSeq: number | null;

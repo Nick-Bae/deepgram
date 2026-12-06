@@ -13,6 +13,7 @@ const VALID_ENGINES: ReadonlySet<TranslationEngine> = new Set<TranslationEngine>
   "deepgram",
   "openai-realtime-translate",
   "gemini-live-translate",
+  "deepgram-plus-gemini",
 ]);
 
 export function isTranslationEngine(value: unknown): value is TranslationEngine {

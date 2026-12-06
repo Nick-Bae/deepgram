@@ -274,7 +274,24 @@ class GeminiPMMPipeline:
         send_to_producer: Callable[[dict[str, Any]], Awaitable[None]],
         broadcast_to_room: Callable[[dict[str, Any]], Awaitable[None]],
         next_seq: Callable[[], int],
+        advance_matcher: bool = True,
+        recent_confirmed_ko: Optional[list] = None,
+        pub_tracer: Optional[Any] = None,
     ) -> None:
+        # advance_matcher — when False, drive_interim / drive_commit do
+        # all the dedup + suppression bookkeeping they always did, but
+        # SKIP every mutation of self.pmm (no pmm_advance call, no
+        # cursor move, no preview-action dispatch) and drive_commit
+        # always returns False. Used by the hybrid Deepgram+Gemini
+        # endpoint: Deepgram owns the single manuscript cursor; the
+        # Gemini leg must see, but not advance, that cursor.
+        #
+        # recent_confirmed_ko — when provided, the pipeline uses the
+        # caller's list (mutable, shared) instead of creating its own.
+        # In hybrid mode the Deepgram leg appends confirmed Korean
+        # here and the Gemini leg's continuation gates read from the
+        # same list, so Gemini suppressions respect what Deepgram just
+        # confirmed.
         self.pmm = pmm_room_state
         self.src_lang_full = src_lang_full
         self.tgt_lang_full = tgt_lang_full
@@ -287,6 +304,15 @@ class GeminiPMMPipeline:
         self._send_to_producer = send_to_producer
         self._broadcast_to_room = broadcast_to_room
         self._next_seq = next_seq
+        self._advance_matcher = advance_matcher
+        self._shared_recent_confirmed_ko = recent_confirmed_ko
+        # Hybrid publication tracer. Opt-in; no-op when None. Covers
+        # the Gemini-side publish/suppress sites that bypass
+        # HybridSession.publish_english — specifically the
+        # continuation-of-recent-confirmed gate and the live
+        # broadcast paths (reviewed_final, spontaneous live partial
+        # and final, replay-after-empty-src).
+        self._pub_tracer = pub_tracer
         # Capture: wrap senders so every outbound payload is recorded
         # in JSONL, tagged with role (host|room). Logging-only; the
         # original callables are called unchanged. No-op when
@@ -378,7 +404,16 @@ class GeminiPMMPipeline:
         # and suppress the re-broadcast.
         self._last_broadcast_seg_id: Optional[str] = None
         self._last_interim_source: str = ""
-        self._recent_confirmed_ko: list[tuple[float, str]] = []
+        # Shared-list mode: when the hybrid Deepgram+Gemini endpoint
+        # injects a list, use it so both legs read/write the same
+        # recent-confirmed buffer. Otherwise own a fresh per-pipeline
+        # list (the existing, unchanged behavior for the standalone
+        # Gemini endpoint).
+        self._recent_confirmed_ko: list[tuple[float, str]] = (
+            self._shared_recent_confirmed_ko
+            if self._shared_recent_confirmed_ko is not None
+            else []
+        )
         self._pmm_owns_caption: bool = False
         # Flag: has a drive_interim with NEW (non-tail) Korean been
         # received since the most recent PMM-handled commit? Used to
@@ -407,6 +442,39 @@ class GeminiPMMPipeline:
         self._last_broadcast_final_ko_norm: str = ""
         self._last_broadcast_final_en_norm: str = ""
         self._last_broadcast_final_ts: float = 0.0
+
+    def _emit_pub(
+        self,
+        *,
+        kind: str,
+        action: str,
+        reason: str,
+        korean: str = "",
+        english: str = "",
+        seg_id: Optional[str] = None,
+        seq: Optional[int] = None,
+        dests: Optional[list] = None,
+    ) -> None:
+        """Opt-in publish-trace emitter. No-op when self._pub_tracer is
+        None. Covers Gemini's own publish/suppress sites (which bypass
+        HybridSession.publish_english).
+        """
+        if self._pub_tracer is None:
+            return
+        try:
+            self._pub_tracer.emit(
+                provider="gemini",
+                kind=kind,
+                action=action,
+                reason=reason,
+                korean=korean or "",
+                english=english or "",
+                seg_id=seg_id,
+                seq=seq,
+                dests=dests,
+            )
+        except Exception:
+            pass
 
     # ---- public helpers the handler calls ----------------------------------
 
@@ -524,6 +592,12 @@ class GeminiPMMPipeline:
                     korean_clip=_clip(korean),
                     reason=reason,
                 )
+                self._emit_pub(
+                    kind="partial",
+                    action="suppress",
+                    reason=f"continuation_of_recent_confirmed:{reason}",
+                    korean=korean,
+                )
                 return True
             # Non-empty Korean that is not a tail — new content.
             return False
@@ -569,6 +643,12 @@ class GeminiPMMPipeline:
                     "suppress_gemini_final_continuation",
                     korean_clip=_clip(korean),
                     reason=reason,
+                )
+                self._emit_pub(
+                    kind="final",
+                    action="suppress",
+                    reason=f"continuation_of_recent_confirmed:{reason}",
+                    korean=korean,
                 )
                 return True
         if (
@@ -847,6 +927,16 @@ class GeminiPMMPipeline:
                 # maybe_remember_suppressed_broadcast for the
                 # known-limitation note.
                 await self._replay_pending_empty_src(text)
+        if not self._advance_matcher:
+            # Hybrid mode: Deepgram's leg owns the single manuscript
+            # cursor. The Gemini leg must NOT advance it off its own
+            # Korean, or two providers would race to confirm segments
+            # with slightly different Korean wording. The bookkeeping
+            # above (fresh-input flag, _last_interim_source, pending-
+            # empty-src replay) is preserved because the suppression
+            # and dedup gates still fire against the shared matcher
+            # state the Deepgram leg writes.
+            return
         now_ms = int(time.time() * 1000)
         cfg = self._effective_config()
         try:
@@ -918,6 +1008,14 @@ class GeminiPMMPipeline:
         final (because the caption is already showing reviewed English
         for this seg)."""
         if not self.pmm.enabled:
+            return False
+        if not self._advance_matcher:
+            # Hybrid mode: do nothing here. Deepgram's leg confirms
+            # segments on its own commit flow; the Gemini leg's
+            # continuation gates (`should_suppress_gemini_final`,
+            # `maybe_adjust_gemini_final`) still fire against the
+            # shared recent-confirmed list without the pipeline
+            # driving a second matcher.
             return False
         src = (src_text or "").strip()
         if not src:
@@ -1465,6 +1563,15 @@ class GeminiPMMPipeline:
         await self._send_to_producer(legacy_shape)
         await self._broadcast_to_room(new_shape)
         await self._broadcast_to_room(legacy_shape)
+        self._emit_pub(
+            kind="final" if is_final else "partial",
+            action="publish",
+            reason="replay_pending_empty_src",
+            korean=src_korean,
+            english=text,
+            seq=seq,
+            dests=["host", "room"],
+        )
         print(
             f"[PMM][gemini][replay-empty-src] is_final={is_final} "
             f"seq={seq} text='{text[:50]}' src='{src_korean[:40]}'"
@@ -1617,4 +1724,14 @@ class GeminiPMMPipeline:
             owns=self._pmm_owns_caption,
             text_clip=_clip(reviewed_text),
             src_clip=_clip(src_ko),
+        )
+        self._emit_pub(
+            kind="final",
+            action="publish",
+            reason="broadcast_reviewed_final",
+            korean=src_ko,
+            english=reviewed_text,
+            seg_id=seg_id,
+            seq=seq,
+            dests=["host", "room"],
         )
