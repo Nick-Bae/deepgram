@@ -181,12 +181,14 @@ class TestGeminiModuleIsolation(unittest.TestCase):
             "__future__",
             "asyncio",
             "base64",
+            "datetime",  # stdlib — _utc_iso() for observability markers
             "json",
             "os",
             "re",  # stdlib regex — used by english_ends_on_sentence_boundary
             "dataclasses",
             "typing",
             "urllib.parse",
+            "uuid",  # stdlib — opaque session_id for observability markers
         }
         unexpected = modules - allowed
         self.assertEqual(
