@@ -94,6 +94,14 @@ from app.sermon_review.room_state import (
     ProgressiveMatcherRoomState,
     build_room_state as pmm_build_room_state,
 )
+# Hybrid Deepgram+Gemini engine support. Each of these modules is new
+# in this change: they do not alter any existing WS endpoint and are
+# used only by `/ws/stt/hybrid-deepgram-gemini` below.
+from app.gemini_pmm import GeminiPMMPipeline
+from app.hybrid_deepgram_gemini import (
+    HybridSession as HybridDeepgramGeminiSession,
+    run_deepgram_leg as _hybrid_run_deepgram_leg,
+)
 from dataclasses import replace as _dc_replace
 from app.auth.firebase_auth import verify_id_token_value
 from app.chunker.ko_chunker import KoChunker
@@ -161,6 +169,17 @@ def _safe_append_segment(
 
 # Global display pacing config (broadcast to display clients)
 APP_DISPLAY_SPEED = {"speed": 1.0}
+
+# Hybrid Deepgram+Gemini engine. Default OFF so production cannot
+# accidentally open two upstream provider sessions per host. Local
+# operator test runs set HYBRID_ENGINE_ENABLED=1 in backend/.env.
+# The /ws/stt/hybrid-deepgram-gemini endpoint refuses connections
+# when this is off, AFTER completing WS auth so a disabled-server
+# response never leaks capability to an unauthenticated client.
+# Separately, the /api/capabilities/engines endpoint exposes this
+# flag so the frontend can hide the option when disabled.
+HYBRID_ENGINE_ENABLED = _env_bool("HYBRID_ENGINE_ENABLED", False)
+
 ROOM_IDLE_TIMEOUT_SEC = int(os.getenv("ROOM_IDLE_TIMEOUT_SEC", "900"))  # 15 min
 ROOM_MAX_DURATION_SEC = int(os.getenv("ROOM_MAX_DURATION_SEC", "10800"))  # 3 hours
 ROOM_SWEEPER_INTERVAL_SEC = int(os.getenv("ROOM_SWEEPER_INTERVAL_SEC", "60"))
@@ -454,6 +473,21 @@ def root():
             "hostPresenceGraceSec": ROOM_HOST_PRESENCE_GRACE_SEC,
             "hostPresenceEndRooms": ROOM_HOST_PRESENCE_END_ROOMS,
         },
+    }
+
+
+@app.get("/api/capabilities/engines")
+def capabilities_engines():
+    """Public, unauthenticated capability map the frontend reads on
+    host-page mount so the engine dropdown only offers engines the
+    server can actually serve. The three default-on engines are always
+    advertised as True; Deepgram+Gemini follows HYBRID_ENGINE_ENABLED.
+    No secrets, no org state, no per-user info — safe to expose."""
+    return {
+        "deepgram": True,
+        "openai-realtime-translate": True,
+        "gemini-live-translate": True,
+        "deepgram-plus-gemini": bool(HYBRID_ENGINE_ENABLED),
     }
 
 
@@ -5457,3 +5491,959 @@ def _deepgram_language_preference(raw: Optional[str]) -> str:
         return overrides[primary]
 
     return primary or DEFAULT_DG_LANGUAGE
+
+
+# Hybrid-endpoint local helpers. Kept local to the hybrid handler so
+# they don't alter any other endpoint's behavior.
+_HYBRID_SENTENCE_END_RE = re.compile(r'[.!?。！？][\s\'")\]]*$')
+
+
+def _english_ends_on_sentence_boundary(text: str) -> bool:
+    """True iff the (trimmed) text ends on a strong sentence boundary."""
+    return bool(_HYBRID_SENTENCE_END_RE.search((text or "").strip()))
+
+
+def _norm_ws_local(s: str) -> str:
+    return " ".join((s or "").split())
+
+
+@app.websocket("/ws/stt/hybrid-deepgram-gemini")
+async def ws_stt_hybrid_deepgram_gemini(websocket: WebSocket):
+    """Hybrid engine: one mic → Deepgram (manuscript decisions) +
+    Gemini Live (spontaneous English). See
+    backend/app/hybrid_deepgram_gemini.py for the handoff policy and
+    the explicit ambiguity we do not hide. Local-only: refuses
+    connections unless HYBRID_ENGINE_ENABLED=1."""
+    src_lang_full = _clean_lang(websocket.query_params.get("source"), "ko")
+    tgt_lang_full = _clean_lang(websocket.query_params.get("target"), "en")
+    src_lang = _normalize_lang(src_lang_full, "ko")
+    target_language = gemini_target_language_code(tgt_lang_full)
+    ctx = _context_from_query_params(websocket.query_params)
+    org_id, room_id = _resolve_room_context(
+        org_id=ctx.get("orgId"),
+        room_id=ctx.get("roomId"),
+        service_key=ctx.get("serviceKey"),
+        church_slug=ctx.get("churchSlug"),
+    )
+    service_key = ctx.get("serviceKey")
+    church_slug = ctx.get("churchSlug")
+    dg_language = _deepgram_language_preference(src_lang_full)
+
+    # Parity with main's subprotocol-auth pattern on /ws/stt/gemini-live-translate.
+    _ws_user, _ws_legacy = await extract_ws_bearer(
+        websocket, legacy_query_token=ctx.get("idToken"), path="/ws/stt/hybrid-deepgram-gemini"
+    )
+    host_uid_claim = _ws_user.uid if _ws_user else None
+    _raw_sp_hdr_hyb: Optional[str] = None
+    try:
+        _hdrs = getattr(websocket, "headers", None)
+        _raw_sp_hdr_hyb = _hdrs.get("sec-websocket-protocol") if _hdrs else None
+    except Exception:
+        _raw_sp_hdr_hyb = None
+    _offered_list_hyb = parse_subprotocol_header(_raw_sp_hdr_hyb)
+    _selected_subproto_hyb = select_ws_subprotocol(_offered_list_hyb)
+    _ht_hyb, _ht_legacy_hyb = extract_ws_host_token_sync(
+        subprotocol_header=_raw_sp_hdr_hyb,
+        legacy_query_token=ctx.get("hostToken"),
+        path="/ws/stt/hybrid-deepgram-gemini",
+        uid_hash_for_log=_ws_hashed_uid(host_uid_claim),
+    )
+    host_token_claim = _ht_hyb
+    _offered_bearer_carrier_hyb = any(
+        p.startswith("bearer.") and p != "bearer." for p in _offered_list_hyb
+    )
+
+    if _offered_bearer_carrier_hyb and host_uid_claim is None:
+        security_event(
+            "ws_auth_rejected",
+            path="/ws/stt/hybrid-deepgram-gemini",
+            org_id=org_id or "",
+            ip=_security_client_ip(websocket),
+            detail="invalid_bearer",
+        )
+        await websocket.close(code=4401)
+        return
+    if not org_id:
+        security_event(
+            "ws_auth_rejected",
+            path="/ws/stt/hybrid-deepgram-gemini",
+            org_id="",
+            ip=_security_client_ip(websocket),
+            detail="missing_org",
+        )
+        await websocket.close(code=1008)
+        return
+    if not _can_host(org_id, host_uid=host_uid_claim, host_token=host_token_claim):
+        security_event(
+            "ws_auth_rejected",
+            path="/ws/stt/hybrid-deepgram-gemini",
+            org_id=org_id,
+            ip=_security_client_ip(websocket),
+            detail="host_auth_failed",
+        )
+        await websocket.close(code=4403 if host_uid_claim else 1008)
+        return
+    if not room_id:
+        security_event(
+            "ws_auth_rejected",
+            path="/ws/stt/hybrid-deepgram-gemini",
+            org_id=org_id,
+            ip=_security_client_ip(websocket),
+            detail="missing_room_id",
+        )
+        await websocket.close(code=1008)
+        return
+
+    if not HYBRID_ENGINE_ENABLED:
+        # Server config refuses it: no two-provider cost without the
+        # operator's explicit opt-in on the host machine's backend/.env.
+        # Auth MUST pass first so a disabled-server response never leaks
+        # capability info to an unauthenticated client.
+        if _selected_subproto_hyb:
+            await websocket.accept(subprotocol=_selected_subproto_hyb)
+        else:
+            await websocket.accept()
+        await websocket.send_json(
+            {
+                "type": "error",
+                "message": "Hybrid engine is disabled on this server (HYBRID_ENGINE_ENABLED=0).",
+            }
+        )
+        await websocket.close(code=1011)
+        return
+
+    api_key = gemini_api_key()
+    if not api_key:
+        if _selected_subproto_hyb:
+            await websocket.accept(subprotocol=_selected_subproto_hyb)
+        else:
+            await websocket.accept()
+        await websocket.send_json(
+            {
+                "type": "error",
+                "message": "GEMINI_API_KEY or GOOGLE_API_KEY is not configured",
+            }
+        )
+        await websocket.close(code=1011)
+        return
+
+    if _selected_subproto_hyb:
+        await websocket.accept(subprotocol=_selected_subproto_hyb)
+    else:
+        await websocket.accept()
+
+    try:
+        _room_live_pre = multichurch_store.is_room_live(org_id, room_id)
+    except Exception:
+        _room_live_pre = True
+    if not _room_live_pre:
+        try:
+            await websocket.close(code=1000, reason="room_ended")
+        except Exception:
+            pass
+        return
+
+    pmm_room_state = pmm_build_room_state(
+        store=multichurch_store,
+        org_id=org_id,
+        room_id=room_id,
+        service_key=service_key,
+    )
+    if pmm_room_state.enabled:
+        print(
+            f"[HYBRID] PMM enabled org={org_id} room={room_id} service={service_key} "
+            f"sermon={pmm_room_state.sermon_id} segments={len(pmm_room_state.segments)}"
+        )
+    else:
+        print(
+            f"[HYBRID] PMM disabled (no linked sermon) org={org_id} room={room_id} "
+            f"service={service_key} — control path: all English from Gemini"
+        )
+
+    closed = asyncio.Event()
+
+    async def _send_to_producer(message: dict[str, Any]) -> None:
+        if closed.is_set():
+            return
+        if websocket.application_state == WebSocketState.DISCONNECTED:
+            return
+        try:
+            await websocket.send_json(message)
+        except Exception:
+            pass
+
+    async def _broadcast_to_room(message: dict[str, Any]) -> None:
+        try:
+            await manager.broadcast_room(org_id, room_id, message)
+        except Exception as exc:
+            print("[HYBRID][broadcast-room-error]", exc)
+
+    # Opt-in hybrid publication tracer. Default: off (no-op sink).
+    # Enable by setting HYBRID_PUB_TRACE_FILE; the tracer appends one
+    # JSONL event per publish/suppress decision from both providers to
+    # that path, tagged with a per-session UUID. Threaded into
+    # HybridSession (covers publish_english's three branches) AND into
+    # GeminiPMMPipeline (covers continuation-gate suppressions and
+    # Gemini's direct-broadcast paths that bypass publish_english).
+    from app.hybrid_pub_trace import HybridPubTracer
+    _pub_tracer = HybridPubTracer.from_env()
+    if _pub_tracer.enabled:
+        print(
+            f"[HYBRID][pub-trace] session_id={_pub_tracer.session_id} "
+            f"file={os.getenv('HYBRID_PUB_TRACE_FILE')!r}"
+        )
+
+    hybrid = HybridDeepgramGeminiSession(
+        org_id=org_id,
+        room_id=room_id,
+        service_key=service_key,
+        church_slug=church_slug,
+        src_lang_full=src_lang_full,
+        tgt_lang_full=tgt_lang_full,
+        pmm_room_state=pmm_room_state,
+        send_to_producer=_send_to_producer,
+        broadcast_to_room=_broadcast_to_room,
+        pub_tracer=_pub_tracer,
+    )
+
+    # ---- Gemini upstream (opens FIRST — its setup handshake is the
+    # slow one; if we opened Deepgram first, DG's streaming socket
+    # would sit idle long enough during Gemini's open to be
+    # closed for inactivity. Observed in field testing 2026-12-04:
+    # the hybrid handler marker fired, Gemini opened, DG then
+    # reported "upstream closed" before the first audio chunk
+    # reached it. Opening Gemini first keeps DG's idle window
+    # minimal — right before the consumer loop launches.) --------
+    async def _gemini_connect():
+        return await websockets.connect(
+            gemini_websocket_url(api_key),
+            ping_interval=20,
+            ping_timeout=20,
+            close_timeout=5,
+            max_size=16 * 1024 * 1024,
+        )
+
+    gemini_session = GeminiLiveSession(
+        target_language=target_language,
+        connect_cb=_gemini_connect,
+    )
+    try:
+        await gemini_session.open()
+    except Exception as exc:
+        try:
+            await gemini_session.close()
+        except Exception:
+            pass
+        await websocket.send_json(
+            {
+                "type": "error",
+                "message": f"Gemini Live connect failed: {str(exc)[:240]}",
+            }
+        )
+        await websocket.close(code=1011)
+        return
+
+    # ---- Deepgram upstream (opened LAST — see the ordering comment
+    # on the Gemini block above). Keyterms and replacements are
+    # built from the org's config, identical to the standalone
+    # Deepgram handler at main.py:2370-2388. The earlier hybrid v1
+    # version passed empty lists and the DG session closed without
+    # emitting transcripts (observed 2026-12-04:
+    # frames_from_dg≤5, audio_bytes_sent_to_dg>0, transcripts=0) —
+    # matching the standalone's URL exactly removes config as a
+    # variable.
+    if src_lang.startswith("ko"):
+        _org_keyterms = multichurch_store.get_org_stt_keyterms_for_session(org_id)
+        _glossary_ko = (
+            [ko for ko, _ in script_store.get_keyword_glossary(room_id=room_id)]
+            if room_id
+            else []
+        )
+        _vocab_rest = (
+            list(script_store.get_vocab_set(room_id=room_id)) if room_id else []
+        )
+        _sermon_vocab = _glossary_ko + [
+            t for t in _vocab_rest if t not in set(_glossary_ko)
+        ]
+        dg_keywords = _build_keyterm_list(
+            org_custom=_org_keyterms,
+            sermon_vocab=_sermon_vocab,
+        )
+        _org_replacements = multichurch_store.get_org_stt_replacements_for_session(
+            org_id
+        )
+        dg_replacements = _build_replace_list(org_custom=_org_replacements)
+    else:
+        dg_keywords = []
+        dg_replacements = []
+
+    try:
+        dg = await connect_to_deepgram(
+            model=deepgram_model_for_language(dg_language),
+            language=dg_language,
+            keywords=dg_keywords,
+            replacements=dg_replacements,
+        )
+    except Exception as exc:
+        try:
+            await gemini_session.close()
+        except Exception:
+            pass
+        if _pub_tracer.enabled:
+            _pub_tracer.emit(
+                provider="hybrid", kind="startup", action="observed",
+                reason="dg_connect_failed",
+                extra={"error": str(exc)[:200]},
+            )
+        await websocket.send_json(
+            {"type": "error", "message": f"Deepgram connect failed: {exc}"}
+        )
+        await websocket.close()
+        return
+    if _pub_tracer.enabled:
+        _pub_tracer.emit(
+            provider="hybrid", kind="startup", action="observed",
+            reason="dg_ready",
+            extra={"model": deepgram_model_for_language(dg_language),
+                   "language": dg_language},
+        )
+
+    # Host registration AFTER both upstreams open; mirrors the pattern
+    # of the two standalone handlers.
+    manager.register_host_shutdown_callback(websocket, closed.set)
+    try:
+        await manager.register_host(websocket, org_id, room_id)
+    except (Exception, asyncio.CancelledError) as exc:
+        print(f"[HYBRID][register_host_failed] org={org_id} room={room_id} err={exc}")
+        manager.unregister_host_shutdown_callback(websocket)
+        try:
+            await dg.close()
+        except Exception:
+            pass
+        try:
+            await gemini_session.close()
+        except Exception:
+            pass
+        try:
+            await websocket.close(code=1011)
+        except Exception:
+            pass
+        if isinstance(exc, asyncio.CancelledError):
+            raise
+        return
+
+    # ---- Gemini leg plumbing --------------------------------------
+    _buffers = GeminiHandlerBuffers()
+    flush_task: asyncio.Task | None = None
+    downsampler = Pcm16Downsampler48To16()
+    chunk_buffer = PcmChunkBuffer()
+    preview_epoch = 0
+
+    def _pmm_next_seq() -> int:
+        return hybrid.next_seq()
+
+    # The Gemini leg's pipeline is wired with:
+    #   * advance_matcher=False — Deepgram owns the cursor
+    #   * recent_confirmed_ko=hybrid.recent_confirmed_ko — Gemini's
+    #     continuation gate reads the same list Deepgram writes
+    gemini_pipeline = GeminiPMMPipeline(
+        pmm_room_state=pmm_room_state,
+        src_lang_full=src_lang_full,
+        tgt_lang_full=tgt_lang_full,
+        org_id=org_id,
+        room_id=room_id,
+        service_key=service_key,
+        church_slug=church_slug,
+        engine_name=GEMINI_LIVE_TRANSLATE_MODEL,
+        provider="google",
+        send_to_producer=_send_to_producer,
+        broadcast_to_room=_broadcast_to_room,
+        next_seq=_pmm_next_seq,
+        advance_matcher=False,
+        recent_confirmed_ko=hybrid.recent_confirmed_ko,
+        pub_tracer=_pub_tracer,
+    )
+
+    async def _broadcast_gemini_english(
+        text: str,
+        *,
+        partial: bool,
+        src_text: str = "",
+        finalization_reason: Optional[str] = None,
+    ) -> None:
+        """Gemini leg's publish hook. Applies the existing suppression
+        gates (PMM preview owns caption, tail/suffix/window-similarity
+        against recent-confirmed), then if the text survives, reviewed-
+        text lookup, then publishes through the shared
+        HybridSession.publish_english — the single publication point."""
+        clean = _norm_ws_local(text)
+        clean_src = _norm_ws_local(src_text)
+        print(
+            f"[HYBRID][gemini-leg] inbound partial={partial} "
+            f"text={clean[:80]!r} src={clean_src[:60]!r}"
+        )
+        if not clean:
+            return
+        # Hybrid preview-ownership rule (2026-12-04 fix). Checked
+        # BEFORE the pipeline gates because those gates read
+        # recent_confirmed_ko, which is only populated on confirm —
+        # during the preview window (preview published, segment not
+        # yet confirmed) the pipeline gates can't see the ownership
+        # and would admit the parallel Gemini paraphrase. Once this
+        # gate taints the current Gemini turn, every subsequent
+        # broadcast within the same turn is suppressed (including
+        # the delayed Gemini final that arrives AFTER Deepgram's
+        # confirm), until `_commit_output` clears the taint on the
+        # next turn boundary.
+        preview_suppress_reason = hybrid.gemini_turn_should_suppress()
+        if preview_suppress_reason is not None:
+            hybrid.mark_gemini_turn_tainted()
+            if _pub_tracer.enabled:
+                _pub_tracer.emit(
+                    provider="gemini",
+                    kind="partial" if partial else "final",
+                    action="suppress",
+                    reason=preview_suppress_reason,
+                    korean=clean_src,
+                    english=clean,
+                )
+            return
+        if pmm_room_state.enabled:
+            if partial:
+                if gemini_pipeline.should_suppress_partial_broadcast(clean_src):
+                    gemini_pipeline.maybe_remember_suppressed_broadcast(
+                        clean, clean_src, is_final=False
+                    )
+                    return
+            else:
+                if gemini_pipeline.should_suppress_gemini_final(clean_src):
+                    gemini_pipeline.maybe_remember_suppressed_broadcast(
+                        clean, clean_src, is_final=True
+                    )
+                    return
+        reviewed_text: Optional[str] = None
+        if not partial and clean_src:
+            reviewed_text = await _reviewed_text_for_live(
+                org_id=org_id,
+                service_key=service_key,
+                source_text=clean_src,
+                source_lang=src_lang_full,
+                target_lang=tgt_lang_full,
+            )
+        publish_text = reviewed_text or clean
+        publish_mode = (
+            "reviewed" if reviewed_text else "gemini_live_translate"
+        )
+        meta_extra: dict[str, Any] = {
+            "provider": "google",
+            "engine": GEMINI_LIVE_TRANSLATE_MODEL,
+            "preview_epoch": preview_epoch,
+        }
+        if not partial:
+            meta_extra["finalization_reason"] = finalization_reason or "unknown"
+        published = await hybrid.publish_english(
+            publish_text,
+            partial=partial,
+            src_text=clean_src,
+            mode=publish_mode,
+            meta_extra=meta_extra,
+            provider="gemini",
+        )
+        if (
+            published
+            and not partial
+            and pmm_room_state.enabled
+            and not reviewed_text
+        ):
+            gemini_pipeline.note_gemini_final_broadcast(clean_src, clean)
+
+    async def _broadcast_audio(data: str) -> None:
+        if not data:
+            return
+        message = {
+            "type": "translated_audio",
+            "provider": "google",
+            "engine": GEMINI_LIVE_TRANSLATE_MODEL,
+            "encoding": "pcm_s16le",
+            "sampleRate": GEMINI_OUTPUT_SAMPLE_RATE,
+            "channels": 1,
+            "data": data,
+        }
+        await _send_to_producer(message)
+        try:
+            await manager.broadcast_room(org_id, room_id, message)
+        except Exception as exc:
+            print("[HYBRID][audio-broadcast-error]", exc)
+
+    async def _commit_output(reason: str) -> None:
+        nonlocal flush_task
+        text = _buffers.output.strip()
+        if not text:
+            return
+        src_text = _buffers.source_at_first_output.strip()
+        _buffers.output = ""
+        _buffers.source = ""
+        _buffers.source_at_first_output = ""
+        _buffers.has_output = False
+        _buffers.discard_input_until_output = True
+        current_task = asyncio.current_task()
+        if (
+            flush_task
+            and flush_task is not current_task
+            and not flush_task.done()
+        ):
+            flush_task.cancel()
+        flush_task = None
+        # Hybrid note: drive_commit is a no-op under advance_matcher=
+        # False; we still call it so any future bookkeeping inside the
+        # pipeline runs in one place.
+        await gemini_pipeline.drive_commit(src_text)
+        await _broadcast_gemini_english(
+            text,
+            partial=False,
+            src_text=src_text,
+            finalization_reason=reason,
+        )
+        # Gemini turn ended. Clear the preview-taint flag so the NEXT
+        # Gemini turn starts eligible — it is only ineligible if a
+        # NEW preview registers before/during that turn. This is the
+        # single boundary the 2026-12-04 fix uses for lifecycle clean-
+        # up; no timers, no phrase heuristics.
+        hybrid.clear_gemini_turn_taint()
+
+    def _schedule_idle_flush(delay: Optional[float] = None) -> None:
+        nonlocal flush_task
+        if flush_task and not flush_task.done():
+            flush_task.cancel()
+        snapshot = _buffers.output
+        effective_delay = (
+            GEMINI_LIVE_IDLE_FLUSH_MS / 1000.0
+            if delay is None
+            else max(0.0, delay)
+        )
+        grace_delay = GEMINI_LIVE_MID_SENTENCE_GRACE_MS / 1000.0
+
+        async def _flush_if_idle() -> None:
+            try:
+                await asyncio.sleep(effective_delay)
+                if not (_buffers.output and _buffers.output == snapshot):
+                    return
+                if (
+                    grace_delay > 0
+                    and not _english_ends_on_sentence_boundary(_buffers.output)
+                ):
+                    await asyncio.sleep(grace_delay)
+                    if not (_buffers.output and _buffers.output == snapshot):
+                        return
+                await _commit_output("idle")
+            except asyncio.CancelledError:
+                pass
+
+        flush_task = asyncio.create_task(_flush_if_idle())
+
+    async def _send_pcm16(pcm16: bytes) -> None:
+        if not pcm16:
+            return
+        delivered = await gemini_session.send(gemini_audio_message(pcm16))
+        if not delivered and gemini_session.closed:
+            raise RuntimeError("gemini session closed")
+
+    def _cancel_flush_on_interrupted() -> None:
+        nonlocal preview_epoch
+        if flush_task and not flush_task.done():
+            flush_task.cancel()
+        preview_epoch += 1
+
+    async def _send_to_producer_with_pmm_tap(message: dict[str, Any]) -> None:
+        if pmm_room_state.enabled and message.get("type") == "stt.partial":
+            korean_text = (message.get("text") or "").strip()
+            if korean_text:
+                # advance_matcher=False means this only updates the
+                # pipeline's internal bookkeeping (_last_interim_source,
+                # fresh-input flag) — the matcher itself is untouched.
+                await gemini_pipeline.drive_interim(korean_text)
+        await _send_to_producer(message)
+
+    callbacks = build_gemini_handler_callbacks(
+        _buffers,
+        send_to_producer=_send_to_producer_with_pmm_tap,
+        broadcast_translation=lambda text, partial, src: _broadcast_gemini_english(
+            text, partial=partial, src_text=src
+        ),
+        broadcast_audio=_broadcast_audio,
+        commit_output=_commit_output,
+        on_interrupted=_cancel_flush_on_interrupted,
+        is_closed=closed.is_set,
+        schedule_idle_flush=_schedule_idle_flush,
+    )
+
+    # Visible connection marker. The host console binds `stt.partial`
+    # to its "what you just said" strip, so this one message proves
+    # end-to-end the handler accepted, both upstreams opened, and the
+    # frontend's reconnect loop isn't silently flipping the socket on
+    # every start. If you don't see "[hybrid] ready — speak now" on
+    # the host after Start, the problem is in handler startup, not
+    # the ASR legs.
+    try:
+        await websocket.send_json(
+            {"type": "stt.partial", "text": "[hybrid] ready — speak now"}
+        )
+    except Exception:
+        pass
+
+    # Shared exit-diagnostics. Per the user's instruction this round:
+    # "Find the first event that ended the session." Each leg timestamps
+    # its exit into this dict; the DG-leg error toast reports WHO exited
+    # first so we can distinguish "DG server closed" from "our teardown
+    # closed DG because something else died first".
+    _t_handler_start = time.monotonic()
+    exit_log: dict[str, dict[str, Any]] = {}
+
+    def _log_exit(who: str, reason: str, **extra: Any) -> None:
+        if who in exit_log:
+            return  # first writer wins
+        exit_log[who] = {
+            "t": round(time.monotonic() - _t_handler_start, 3),
+            "reason": reason,
+            **extra,
+        }
+
+    # Decoupled fan-out: client → (DG inline, Gemini queue) ---------
+    # Rationale: the consumer MUST not block on Gemini backpressure,
+    # because that also stalls `dg.send()` and starves Deepgram of
+    # audio within ~1 s of connect — which caused DG to close with
+    # one admin frame + zero transcripts on every prior round
+    # (observed 2026-12-04 across four tests, with audio_bytes_sent
+    # varying 109 KB–407 KB, matching variable Gemini backpressure
+    # exactly). Gemini writes are now drained by a separate task
+    # from a bounded queue; if Gemini falls behind we drop frames
+    # from the Gemini stream to keep Deepgram's stream unimpaired.
+    gemini_pcm_queue: asyncio.Queue[bytes] = asyncio.Queue(maxsize=200)
+    gemini_dropped_frames = 0
+
+    async def from_client_to_providers() -> None:
+        nonlocal gemini_dropped_frames
+        print("[HYBRID][consumer] started")
+        try:
+            while True:
+                msg = await websocket.receive()
+                if msg.get("type") == "websocket.disconnect":
+                    _log_exit(
+                        "consumer",
+                        "client_disconnect",
+                        code=msg.get("code"),
+                        reason=str(msg.get("reason") or "")[:120],
+                    )
+                    break
+                if (pcm48 := msg.get("bytes")):
+                    hybrid.client_pcm_frames += 1
+                    try:
+                        await dg.send(pcm48)
+                        hybrid.dg_audio_bytes += len(pcm48)
+                        if (
+                            hybrid.client_pcm_frames == 1
+                            and _pub_tracer.enabled
+                        ):
+                            _pub_tracer.emit(
+                                provider="hybrid", kind="startup",
+                                action="observed",
+                                reason="first_audio_forwarded_to_dg",
+                                extra={"bytes": len(pcm48)},
+                            )
+                    except Exception as exc:
+                        hybrid.dg_send_errors += 1
+                        if hybrid.dg_send_errors <= 3:
+                            print("[HYBRID][dg-send-error]", exc)
+                    try:
+                        gemini_pcm_queue.put_nowait(pcm48)
+                    except asyncio.QueueFull:
+                        gemini_dropped_frames += 1
+                        if gemini_dropped_frames <= 3 or gemini_dropped_frames % 100 == 0:
+                            print(
+                                f"[HYBRID][gemini-queue-full] dropped={gemini_dropped_frames}"
+                            )
+                    if (
+                        hybrid.client_pcm_frames == 1
+                        or hybrid.client_pcm_frames % 200 == 0
+                    ):
+                        print(
+                            f"[HYBRID][consumer] frames={hybrid.client_pcm_frames} "
+                            f"dg_bytes={hybrid.dg_audio_bytes} "
+                            f"dg_errors={hybrid.dg_send_errors} "
+                            f"gemini_chunks={hybrid.gemini_chunks_sent} "
+                            f"gemini_dropped={gemini_dropped_frames}"
+                        )
+                elif (text_msg := msg.get("text")):
+                    try:
+                        payload = json.loads(text_msg)
+                    except Exception:
+                        payload = {}
+                    if payload.get("type") in {"finalize", "stop"}:
+                        try:
+                            await gemini_pcm_queue.put(b"__FINALIZE__")
+                        except Exception:
+                            pass
+                        if payload.get("type") == "stop":
+                            break
+        except Exception as exc:
+            _log_exit("consumer", f"exception:{type(exc).__name__}:{str(exc)[:80]}")
+            if not closed.is_set():
+                print("[HYBRID][client->providers][error]", exc)
+        finally:
+            _log_exit("consumer", "fallthrough")
+            print(
+                f"[HYBRID][consumer] exit frames={hybrid.client_pcm_frames} "
+                f"dg_bytes={hybrid.dg_audio_bytes} "
+                f"dg_errors={hybrid.dg_send_errors} "
+                f"gemini_chunks={hybrid.gemini_chunks_sent} "
+                f"gemini_dropped={gemini_dropped_frames}"
+            )
+            try:
+                gemini_pcm_queue.put_nowait(b"__CLOSE__")
+            except Exception:
+                pass
+            closed.set()
+
+    async def gemini_sender_task() -> None:
+        """Drain the Gemini PCM queue independently of the main
+        consumer, so Gemini backpressure never stalls Deepgram.
+        Dropping frames on a full queue is preferred to blocking.
+        """
+        print("[HYBRID][gemini-sender] started")
+        try:
+            while True:
+                pcm48 = await gemini_pcm_queue.get()
+                if pcm48 == b"__CLOSE__":
+                    _log_exit("gemini_sender", "close_sentinel")
+                    break
+                if pcm48 == b"__FINALIZE__":
+                    try:
+                        await _send_pcm16(chunk_buffer.flush())
+                    except Exception:
+                        pass
+                    continue
+                pcm16 = downsampler.push(pcm48)
+                for chunk in chunk_buffer.push(pcm16):
+                    try:
+                        await _send_pcm16(chunk)
+                        hybrid.gemini_chunks_sent += 1
+                    except Exception as exc:
+                        _log_exit(
+                            "gemini_sender",
+                            f"send_error:{type(exc).__name__}:{str(exc)[:80]}",
+                        )
+                        print("[HYBRID][gemini-send-error]", exc)
+                        return
+        except asyncio.CancelledError:
+            _log_exit("gemini_sender", "cancelled")
+            raise
+        except Exception as exc:
+            _log_exit(
+                "gemini_sender", f"exception:{type(exc).__name__}:{str(exc)[:80]}"
+            )
+            print("[HYBRID][gemini-sender][error]", exc)
+        finally:
+            print(
+                f"[HYBRID][gemini-sender] exit chunks={hybrid.gemini_chunks_sent}"
+            )
+
+    # Lifecycle note: previously each leg's `finally` called
+    # `closed.set()`, which meant that if EITHER provider WS closed
+    # (even cleanly, even with zero transcripts) the whole hybrid
+    # session tore down — silently, before anything surfaced to the
+    # UI. That matches the "mic moving, nothing happens" symptom
+    # exactly. Now only the consumer loop exiting (= client gone)
+    # triggers teardown. A dead leg emits an error to the host via
+    # `send_to_producer` and the other leg keeps running.
+    async def deepgram_leg_task() -> None:
+        try:
+            frames, transcripts, close_code, close_reason = (
+                await _hybrid_run_deepgram_leg(hybrid, dg)
+            )
+        except asyncio.CancelledError:
+            _log_exit("dg_leg", "cancelled")
+            raise
+        except Exception as exc:
+            _log_exit("dg_leg", f"exception:{type(exc).__name__}:{str(exc)[:80]}")
+            print("[HYBRID][deepgram-leg-fatal]", exc)
+            try:
+                await _send_to_producer(
+                    {
+                        "type": "error",
+                        "message": f"Deepgram leg failed: {str(exc)[:200]}",
+                    }
+                )
+            except Exception:
+                pass
+            return
+        _log_exit(
+            "dg_leg",
+            "upstream_closed",
+            close_code=close_code,
+            close_reason=str(close_reason or "")[:80],
+            frames=frames,
+            transcripts=transcripts,
+        )
+        # Normal return (DG WS closed with no exception). Build a
+        # specific message so the operator can see WHY — the previous
+        # generic "upstream closed" string hid real causes (idle
+        # timeout, auth, quota, server-initiated close). Includes the
+        # outbound-byte counter so we can tell at a glance whether
+        # audio was actually reaching DG or we never forwarded any.
+        if transcripts == 0:
+            reason_parts = [
+                f"frames_from_dg={frames}",
+                f"audio_bytes_sent_to_dg={hybrid.dg_audio_bytes}",
+                f"client_pcm_frames={hybrid.client_pcm_frames}",
+            ]
+            if hybrid.dg_send_errors > 0:
+                reason_parts.append(f"dg_send_errors={hybrid.dg_send_errors}")
+            if close_code is not None:
+                reason_parts.append(f"code={close_code}")
+            if close_reason:
+                reason_parts.append(f"reason={close_reason}")
+            why = ", ".join(reason_parts)
+            raw_frames = getattr(dg, "_hybrid_first_frames", []) or []
+            frames_blob = " || ".join(raw_frames) if raw_frames else "(none)"
+            # Who exited first? Give the DG leg a brief grace period
+            # so a concurrent consumer/gemini exit can register before
+            # we snapshot. This is a diagnostic snapshot, not a
+            # coordination event — we don't wait for other legs to
+            # finish, just check what has already been logged within
+            # the typical ~50 ms race window.
+            try:
+                await asyncio.sleep(0.05)
+            except Exception:
+                pass
+            if exit_log:
+                ordered = sorted(exit_log.items(), key=lambda kv: kv[1]["t"])
+                first_who, first_info = ordered[0]
+                first_summary = (
+                    f"first_exit={first_who}@{first_info['t']}s "
+                    f"reason={first_info['reason']}"
+                )
+                extras = {
+                    k: v
+                    for k, v in first_info.items()
+                    if k not in {"t", "reason"}
+                }
+                if extras:
+                    first_summary += " " + " ".join(
+                        f"{k}={v}" for k, v in extras.items()
+                    )
+                all_summary = "; ".join(
+                    f"{w}@{info['t']}s:{info['reason']}" for w, info in ordered
+                )
+            else:
+                first_summary = "first_exit=(none logged yet)"
+                all_summary = "(no exits logged)"
+            # Also probe live socket/handle state at snapshot time.
+            try:
+                client_state = str(websocket.client_state).rsplit(".", 1)[-1]
+            except Exception:
+                client_state = "?"
+            try:
+                app_state = str(websocket.application_state).rsplit(".", 1)[-1]
+            except Exception:
+                app_state = "?"
+            try:
+                gemini_closed = bool(getattr(gemini_session, "closed", False))
+            except Exception:
+                gemini_closed = False
+            state_summary = (
+                f"client_ws={client_state}/{app_state} "
+                f"gemini_closed={gemini_closed}"
+            )
+            message = (
+                f"Deepgram upstream closed before any transcript ({why}). "
+                f"{first_summary} || order: {all_summary} || {state_summary} || "
+                f"DG raw frames: {frames_blob[:1000]}"
+            )
+        else:
+            message = (
+                f"Deepgram upstream closed after {transcripts} transcript(s); "
+                "reviewed captions are off. Gemini leg continues."
+            )
+        try:
+            await _send_to_producer({"type": "error", "message": message})
+        except Exception:
+            pass
+
+    async def gemini_leg_task() -> None:
+        try:
+            await run_gemini_recovery_dispatch(gemini_session, callbacks)
+        except asyncio.CancelledError:
+            _log_exit("gemini_leg", "cancelled")
+            raise
+        except Exception as exc:
+            _log_exit(
+                "gemini_leg", f"exception:{type(exc).__name__}:{str(exc)[:80]}"
+            )
+            print("[HYBRID][gemini-leg-fatal]", exc)
+            try:
+                await _send_to_producer(
+                    {
+                        "type": "error",
+                        "message": f"Gemini leg failed: {str(exc)[:200]}",
+                    }
+                )
+            except Exception:
+                pass
+            return
+        _log_exit("gemini_leg", "upstream_closed")
+        try:
+            await _send_to_producer(
+                {
+                    "type": "error",
+                    "message": "Gemini upstream closed; live translation is off. Other engine options still work.",
+                }
+            )
+        except Exception:
+            pass
+
+    consumer = asyncio.create_task(from_client_to_providers())
+    dg_leg = asyncio.create_task(deepgram_leg_task())
+    gemini_leg = asyncio.create_task(gemini_leg_task())
+    gemini_sender = asyncio.create_task(gemini_sender_task())
+    # Note: a KeepAlive task was tried here and removed. The
+    # `websockets` library requires at most one coroutine calling
+    # `send()` on a given connection; interleaving the consumer's
+    # binary PCM sends with periodic text KeepAlive sends from a
+    # second task corrupts outgoing frames and causes Deepgram to
+    # close the stream without emitting transcripts (observed
+    # 2026-12-04: frames_from_dg=5, audio_bytes_sent_to_dg=407040,
+    # transcripts=0). With the Gemini-first connect order already in
+    # place, DG's post-connect idle window is sub-second and the
+    # audio stream itself (≥100 KB/s) keeps DG active during
+    # speech. Pauses stay well under DG's ~10 s inactivity timeout.
+    try:
+        await closed.wait()
+    finally:
+        closed.set()
+        consumer.cancel()
+        dg_leg.cancel()
+        gemini_leg.cancel()
+        gemini_sender.cancel()
+        if flush_task and not flush_task.done():
+            flush_task.cancel()
+        try:
+            await asyncio.gather(
+                consumer, dg_leg, gemini_leg, gemini_sender, return_exceptions=True
+            )
+        except Exception:
+            pass
+        try:
+            await asyncio.wait_for(_commit_output("shutdown"), timeout=3.0)
+        except Exception:
+            pass
+        try:
+            await dg.close()
+        except Exception:
+            pass
+        try:
+            await gemini_session.close()
+        except Exception:
+            pass
+        manager.note_host_disconnected(websocket)
+
+
