@@ -8,6 +8,7 @@ import { API_URL } from '../utils/urls'
 import { getAuthTokenFromSession, contextFromSession } from '../utils/streamContext'
 import { useDeepgramProducer } from '../lib/useDeepgramProducer'
 import type { DeepgramProducerController } from '../lib/useDeepgramProducer'
+import { resolveListenerDisplaySrc } from '../utils/listenerSourceResolve'
 
 const DEBUG = process.env.NEXT_PUBLIC_DEBUG === '1';
 
@@ -79,7 +80,7 @@ const TTS_PROVIDER_OPTIONS = [
 ] as const
 
 type TTSProvider = (typeof TTS_PROVIDER_OPTIONS)[number]['value']
-export type TranslationEngine = 'deepgram' | 'openai-realtime-translate' | 'gemini-live-translate'
+export type TranslationEngine = 'deepgram' | 'openai-realtime-translate' | 'gemini-live-translate' | 'deepgram-plus-gemini'
 type BroadcastIssueTone = 'warning' | 'critical'
 type BroadcastIssue = {
   id: string
@@ -305,7 +306,9 @@ export default function TranslationBox({
       ? 'OpenAI Realtime Translate'
       : translationEngine === 'gemini-live-translate'
         ? 'Gemini Live Translate'
-        : 'Deepgram + GPT'
+        : translationEngine === 'deepgram-plus-gemini'
+          ? 'Deepgram + Gemini (hybrid, local)'
+          : 'Deepgram + GPT'
   const startProducer = useCallback(async () => {
     const startWithOptions = dgStart as (options?: { sourceLang?: string; targetLang?: string; earlyCommit?: boolean; engine?: TranslationEngine }) => Promise<void>
     await startWithOptions({ sourceLang, targetLang, earlyCommit: earlyCommitEnabled, engine: translationEngine })
@@ -862,7 +865,8 @@ export default function TranslationBox({
       }
     }).meta;
     const isFinal = !!lastMeta?.is_final;
-    const committedSrc = typeof incomingLast.srcText === 'string' ? incomingLast.srcText.trim() : '';
+    const committedSrcRaw: string | undefined = typeof incomingLast.srcText === 'string' ? incomingLast.srcText : undefined;
+    const committedSrc = typeof committedSrcRaw === 'string' ? committedSrcRaw.trim() : '';
 
     if (!incoming && !committedSrc) return;
 
@@ -872,7 +876,21 @@ export default function TranslationBox({
     }
 
     if (incoming) {
-      console.log('[FE][WS][in]', { seq, isFinal, out: clip(incoming) });
+      // On finals: surface `meta.finalization_reason` (backend already
+      // emits it) so the next replay can distinguish the commit source
+      // (turn_complete / idle / shutdown / sentence / client_finalize)
+      // without needing a separate backend log. This is purely
+      // additive logging — no behavior change.
+      const finalizationReason =
+        isFinal && lastMeta && typeof (lastMeta as { finalization_reason?: unknown }).finalization_reason === 'string'
+          ? (lastMeta as { finalization_reason: string }).finalization_reason
+          : undefined;
+      console.log('[FE][WS][in]', {
+        seq,
+        isFinal,
+        out: clip(incoming),
+        ...(finalizationReason ? { reason: finalizationReason } : {}),
+      });
       if (isFinal) {
         lastFinalTranslatedAtRef.current = Date.now();
       } else {
@@ -916,29 +934,60 @@ export default function TranslationBox({
           console.log('[FE][TTS][skip]', { isMuted, sameAsCurrent: incoming === currentSpokenRef.current });
         }
         if (incoming) {
-          const srcForLog = committedSrc || clauseRef.current.trim() || lastInterimRef.current.trim()
+          // Known-unknown: do not substitute clauseRef/interimRef for
+          // the committed line's source. See resolveListenerDisplaySrc
+          // doc for the rule. 2026-11-26 Gemini replay: seq 6 final
+          // en 'for? When I think about it, the' arrived with empty
+          // snapshot src; the old `||` fallback captioned it with the
+          // host's current Korean partial '기다리던 소식을 듣고'
+          // (unrelated continuation).
+          const resolvedForLine = resolveListenerDisplaySrc({
+            incomingSrcText: committedSrcRaw,
+            localClauseKo: clauseRef.current,
+            localInterimKo: lastInterimRef.current,
+          });
           setCommittedLines(prev => [
             ...prev.slice(-19),
-            { id: Date.now(), srcText: srcForLog, translated: incoming },
+            { id: Date.now(), srcText: resolvedForLine.displaySrc, translated: incoming },
           ])
         }
       }
 
-      const bestSourceForLog = committedSrc || clauseRef.current.trim() || lastInterimRef.current.trim()
-      console.log('[FE][WS][final][ko]', { seq, src: clip(bestSourceForLog || '(none)') })
+      const resolvedForLog = resolveListenerDisplaySrc({
+        incomingSrcText: committedSrcRaw,
+        localClauseKo: clauseRef.current,
+        localInterimKo: lastInterimRef.current,
+      });
+      console.log('[FE][WS][final][ko]', {
+        seq,
+        src: clip(
+          resolvedForLog.displaySrc ||
+            (resolvedForLog.isKnownUnknown ? '(known-unknown)' : '(none)'),
+        ),
+      })
       if (incoming) {
         console.log('[FE][WS][final][en]', { seq, out: clip(incoming) })
       }
       softMapRef.current.delete(seq);
 
-      const clauseSnapshot = clauseRef.current.trim();
-      const interimSnapshot = lastInterimRef.current.trim();
-      const bestSource = committedSrc || clauseSnapshot || interimSnapshot;
-      if (bestSource) {
-        const displaySource = formatSourceForDisplay(bestSource);
+      const resolved = resolveListenerDisplaySrc({
+        incomingSrcText: committedSrcRaw,
+        localClauseKo: clauseRef.current,
+        localInterimKo: lastInterimRef.current,
+      });
+      if (resolved.displaySrc) {
+        const displaySource = formatSourceForDisplay(resolved.displaySrc);
         setText(displaySource);
         if (DEBUG) {
           console.log('[FE][WS][final][src]', { seq, src: clip(displaySource) });
+        }
+      } else if (resolved.isKnownUnknown) {
+        // Backend explicitly said no known pair → clear any stale
+        // Korean caption from the prior final rather than leave it
+        // sitting under unrelated English.
+        setText('');
+        if (DEBUG) {
+          console.log('[FE][WS][final][src]', { seq, src: '(known-unknown)' });
         }
       }
       clauseRef.current = '';

@@ -190,6 +190,9 @@ export default function Display() {
                       style={{
                         fontSize: isCurrent ? "clamp(28px, 5vw, 72px)" : "clamp(24px, 4.4vw, 64px)",
                         fontWeight: isCurrent ? 800 : 500,
+                        width: "100%",
+                        minHeight: isCurrent ? "2.3em" : undefined,
+                        boxSizing: "border-box",
                         wordBreak: "break-word",
                         opacity: isCurrent ? 1 : 0.55,
                         color: isCurrent ? "#fff" : "rgba(255,255,255,0.7)",
@@ -223,15 +226,16 @@ export default function Display() {
               margin: "0 auto",
               display: "flex",
               flexDirection: "column",
-              alignItems: "center",
+              alignItems: "stretch",
               gap: "1.6rem",
-              textAlign: "center",
+              textAlign: "left",
             }}
           >
             {lastKr && (
               <div
                 style={{
                   opacity: 0.72,
+                  width: "100%",
                   fontSize: "clamp(18px, 2.8vw, 52px)",
                   letterSpacing: "0.04em",
                   lineHeight: 1.3,
@@ -244,6 +248,9 @@ export default function Display() {
 
             <div
               style={{
+                width: "100%",
+                minHeight: "3.12em",
+                boxSizing: "border-box",
                 fontSize: "clamp(48px, 8.5vw, 128px)",
                 fontWeight: enLines.length > 0 ? 800 : 300,
                 lineHeight: 1.04,
@@ -260,6 +267,8 @@ export default function Display() {
             {enLines.length > 1 && (
               <div
                 style={{
+                  width: "100%",
+                  textAlign: "left",
                   display: "flex",
                   flexDirection: "column",
                   gap: "0.3em",

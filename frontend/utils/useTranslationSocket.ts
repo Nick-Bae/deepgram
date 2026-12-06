@@ -10,6 +10,7 @@ import { appendStreamContextToUrl, getAuthTokenFromSession, getHostTokenFromSess
 // by both frontend hooks via one source of truth.
 import { TERMINAL_CLOSE_CODES as _SHARED_TERMINAL_CLOSE_CODES, retryDecision } from '../lib/wsRetryPolicy';
 import { WsLifecycle, type WsTerminalReason } from '../lib/wsLifecycle';
+import { resolveSrcPreserving } from './translationSrcPreservation';
 
 type Meta = {
   translated?: string;
@@ -99,6 +100,12 @@ export type LastState = {
   segmentId?: string | number;
   rev?: number;
   seq: number;               // <- make non-optional for simpler logic
+  // Session generation — identifies the WS session this seq was
+  // issued under. seq alone is not an identity key: the backend
+  // resets the counter on reconnect, so two sessions can both have
+  // seq=1 with unrelated content. Downstream consumers should
+  // match `(gen, seq)` before inheriting state from a prior event.
+  gen: number;
   srcText?: string;
   srcLang?: string;
   meta?: Meta;
@@ -144,6 +151,7 @@ export function useTranslationSocket({ isProducer = false }: { isProducer?: bool
     matchScore: 0,
     matchedSource: null,
     seq: 0,                  // <- start at 0
+    gen: 0,
     meta: undefined,
   });
 
@@ -165,6 +173,11 @@ export function useTranslationSocket({ isProducer = false }: { isProducer?: bool
 
   const seqRef = useRef(0);
   const nextSeq = () => ++seqRef.current;
+  // Session generation — bumped on every socket open. Used as the
+  // identity key alongside seq so a reconnect (where the server
+  // seq counter resets) can't inherit the source text of a prior
+  // session's seq-1 event.
+  const sessionGenRef = useRef(0);
 
   // Redis Pub/Sub fanout dedup: the backend stamps `_rseq` on every cross-instance
   // broadcast (monotonic per room, from Redis INCR). Under `--max-instances > 1`,
@@ -371,6 +384,10 @@ export function useTranslationSocket({ isProducer = false }: { isProducer?: bool
         // `onmessage` confirm the handshake succeeded. Reset moved below.
         // reset local seq on a fresh connection so effects re-run on first message
         seqRef.current = 0;
+        // Bump the session generation. Any prior seq lives in the
+        // previous session and must not be inherited by same-seq
+        // events from this one.
+        sessionGenRef.current += 1;
         // Reset fanout dedup ref on reconnect — a new backend instance may
         // start a fresh Redis INCR counter (per-room TTL is 24h; harmless
         // to reset here regardless).
@@ -493,8 +510,8 @@ export function useTranslationSocket({ isProducer = false }: { isProducer?: bool
         if (typeof raw.text === 'string' && raw.mode) {
           const mode = (raw.mode === 'live' ? 'realtime' : raw.mode) as 'pre' | 'realtime';
           const seq = typeof raw.seq === 'number' ? raw.seq : nextSeq();
-          const srcText = typeof raw?.src?.text === 'string' ? raw.src.text : undefined;
-          const srcLang = typeof raw?.src?.lang === 'string' ? raw.src.lang : undefined;
+          const incomingSrcText = typeof raw?.src?.text === 'string' ? raw.src.text : undefined;
+          const incomingSrcLang = typeof raw?.src?.lang === 'string' ? raw.src.lang : undefined;
           const liveMeta: Meta = typeof raw.meta === 'object' && raw.meta
             ? { ...raw.meta }
             : {};
@@ -502,19 +519,32 @@ export function useTranslationSocket({ isProducer = false }: { isProducer?: bool
             liveMeta.is_final = raw.mode === 'live';
           }
 
-          setLast({
-            text: raw.text,
-            lang: (raw.tgt?.lang as string) || 'en',
-            mode,
-            matchScore: 0,
-            matchedSource: null,
-            preview: undefined,
-            segmentId: seq,
-            rev: 0,
-            seq,
-            srcText,
-            srcLang,
-            meta: liveMeta,
+          // Source preservation: delegated to resolveSrcPreserving.
+          // See that helper's doc comment for the rules.
+          const gen = sessionGenRef.current;
+          setLast((prev) => {
+            const { srcText, srcLang } = resolveSrcPreserving({
+              prev,
+              gen,
+              seq,
+              incomingSrcText,
+              incomingSrcLang,
+            });
+            return {
+              text: raw.text,
+              lang: (raw.tgt?.lang as string) || 'en',
+              mode,
+              matchScore: 0,
+              matchedSource: null,
+              preview: undefined,
+              segmentId: seq,
+              rev: 0,
+              seq,
+              gen,
+              srcText,
+              srcLang,
+              meta: liveMeta,
+            };
           });
           return;
         }
@@ -528,6 +558,7 @@ export function useTranslationSocket({ isProducer = false }: { isProducer?: bool
           const rev = typeof meta.rev === 'number' ? meta.rev : 0;
           const seq = typeof meta.seq === 'number' ? meta.seq : nextSeq();
 
+          const gen = sessionGenRef.current;
           if (isPartial) {
             setLast((prev) => ({
               ...prev,
@@ -535,22 +566,47 @@ export function useTranslationSocket({ isProducer = false }: { isProducer?: bool
               segmentId: segId,
               rev,
               seq,     // track latest seq even on partials (safe)
+              gen,
               meta: { ...(prev.meta ?? {}), ...meta },
             }));
           } else {
-            const srcText = typeof meta.source_text === 'string' ? meta.source_text : undefined;
-            setLast({
-              text: b.payload ?? meta.translated ?? '',
-              lang: b.lang ?? 'en',
-              mode: (meta.mode === 'live' ? 'realtime' : (meta.mode as 'pre' | 'realtime')) ?? 'realtime',
-              matchScore: typeof meta.match_score === 'number' ? meta.match_score : 0,
-              matchedSource: (meta.matched_source as string) ?? null,
-              preview: undefined,
-              segmentId: segId,
-              rev,
-              seq,
-              srcText,
-              meta,
+            // Source preservation: legacy final shape may follow the
+            // new-shape final (backend emits both). If this legacy
+            // event's meta.source_text is absent, keep the srcText
+            // already set by the earlier new-shape event for the
+            // SAME (gen, seq). See the matching comment on Shape 3
+            // above. Cross-session (different gen) never inherits.
+            // Without this guard, TranslationBox falls back to
+            // clauseRef / lastInterimRef and can label the current
+            // Korean partial as the source of a finalized English
+            // result it does not actually belong to.
+            const incomingSrcText =
+              typeof meta.source_text === 'string' ? meta.source_text : undefined;
+            const incomingSrcLang =
+              typeof meta.source_lang === 'string' ? meta.source_lang : undefined;
+            setLast((prev) => {
+              const { srcText, srcLang } = resolveSrcPreserving({
+                prev,
+                gen,
+                seq,
+                incomingSrcText,
+                incomingSrcLang,
+              });
+              return {
+                text: b.payload ?? meta.translated ?? '',
+                lang: b.lang ?? 'en',
+                mode: (meta.mode === 'live' ? 'realtime' : (meta.mode as 'pre' | 'realtime')) ?? 'realtime',
+                matchScore: typeof meta.match_score === 'number' ? meta.match_score : 0,
+                matchedSource: (meta.matched_source as string) ?? null,
+                preview: undefined,
+                segmentId: segId,
+                rev,
+                seq,
+                gen,
+                srcText,
+                srcLang,
+                meta,
+              };
             });
           }
           return;
@@ -569,6 +625,7 @@ export function useTranslationSocket({ isProducer = false }: { isProducer?: bool
             segmentId: undefined,
             rev: 0,
             seq: nextSeq(),
+            gen: sessionGenRef.current,
             meta: undefined,
           });
           return;

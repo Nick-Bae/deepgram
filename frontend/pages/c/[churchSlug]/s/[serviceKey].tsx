@@ -659,9 +659,9 @@ export default function ChurchServiceListenerPage() {
               width: "min(1800px, 90vw)",
               display: "flex",
               flexDirection: "column",
-              alignItems: "center",
+              alignItems: "stretch",
               gap: "0.5em",
-              textAlign: "center",
+              textAlign: "left",
             }}
           >
             {subtitleLines.length > 0 ? (
@@ -673,6 +673,9 @@ export default function ChurchServiceListenerPage() {
                     style={{
                       fontSize: isCurrent ? "clamp(28px, 4.5vw, 68px)" : "clamp(16px, 2.6vw, 40px)",
                       fontWeight: isCurrent ? 700 : 300,
+                      width: "100%",
+                      minHeight: isCurrent ? "2.4em" : undefined,
+                      boxSizing: "border-box",
                       wordBreak: "break-word",
                       lineHeight: 1.2,
                       opacity: isCurrent ? 1 : 0.35,
@@ -680,7 +683,7 @@ export default function ChurchServiceListenerPage() {
                       letterSpacing: isCurrent ? "-0.01em" : "0",
                       textShadow: isCurrent ? "0 2px 24px rgba(15,45,77,0.8), 0 0 60px rgba(167,118,147,0.15)" : "none",
                       transition: "opacity 300ms ease",
-                      animation: isCurrent ? "text-in 250ms ease forwards" : "none",
+                      animation: "none",
                     }}
                   >
                     {line}
@@ -714,13 +717,16 @@ export default function ChurchServiceListenerPage() {
             alignItems: "center",
             justifyContent: "center",
             padding: "12vh 7vw 14vh",
-            textAlign: "center",
+            textAlign: "left",
             zIndex: 8,
           }}
         >
           <div
             style={{
               maxWidth: "min(1400px, 92vw)",
+              width: "min(1400px, 92vw)",
+              minHeight: "3.15em",
+              boxSizing: "border-box",
               fontSize: "clamp(52px, 11vw, 160px)",
               fontWeight: displayEnLines.length > 0 ? 700 : 200,
               lineHeight: 1.05,
@@ -729,7 +735,7 @@ export default function ChurchServiceListenerPage() {
               fontStyle: displayEnLines.length > 0 ? "normal" : "italic",
               textShadow: displayEnLines.length > 0 ? "0 0 80px rgba(167,118,147,0.2), 0 4px 32px rgba(15,45,77,0.6)" : "none",
               transition: "color 400ms ease, font-weight 400ms ease",
-              animation: displayEnLines.length > 0 ? "text-in 300ms ease forwards" : "none",
+              animation: "none",
             }}
           >
             {currentEn}
@@ -739,6 +745,8 @@ export default function ChurchServiceListenerPage() {
             <div
               style={{
                 marginTop: "2rem",
+                width: "min(1400px, 92vw)",
+                textAlign: "left",
                 display: "flex",
                 flexDirection: "column",
                 gap: "0.3em",

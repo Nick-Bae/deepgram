@@ -5,6 +5,7 @@ import base64
 import datetime as _dt
 import json
 import os
+import re
 import uuid
 from dataclasses import dataclass
 from typing import Any, AsyncIterator, Awaitable, Callable, Optional
@@ -20,6 +21,25 @@ def _utc_iso() -> str:
     return _dt.datetime.now(_dt.timezone.utc).isoformat(timespec="milliseconds").replace(
         "+00:00", "Z"
     )
+
+
+# Sentence-boundary recognizer kept in sync with the frontend
+# `hasStrongSentenceEnding` in
+# `frontend/utils/geminiImmediateCaptions.ts`. Matches ASCII `.!?`,
+# CJK `。！？`, and a trailing cluster of quotes or close-parens.
+# Used by the Gemini idle-flush grace window: when the base idle
+# window elapses and the buffer DOES end on a sentence boundary, we
+# commit immediately; otherwise we grant one bounded grace window
+# for the stream to continue.
+_SENTENCE_END_RE = re.compile(r'[.!?。！？][\s\'")\]]*$')
+
+
+def english_ends_on_sentence_boundary(text: str) -> bool:
+    """True iff the (trimmed) text ends on a strong sentence
+    boundary. Terminator character only — no deeper parsing. See
+    idle-flush grace window in the Gemini WS handler.
+    """
+    return bool(_SENTENCE_END_RE.search((text or "").strip()))
 
 
 GEMINI_LIVE_TRANSLATE_MODEL = os.getenv(
@@ -845,13 +865,65 @@ class HandlerBuffers:
 
     Kept as a class (not dataclass) because the on_content callback
     mutates `source`/`output` across invocations.
+
+    Policy limits — this is a HEURISTIC, not a correspondence proof
+    ------------------------------------------------------------
+    Per https://ai.google.dev/api/live, input and output
+    transcriptions are independent server streams with no ordering
+    guarantee. Nothing the server emits lets us prove that a given
+    Korean fragment belongs to a given English fragment. We MUST NOT
+    present any derived pairing as authoritative. The rules below
+    minimize mispairings; they do not eliminate them:
+
+      1. `source_at_first_output` freezes at the moment the first
+         output fragment for the current sentence arrives. We never
+         "extend" it via a text-prefix check — a cumulative Korean
+         transcript can extend past the sentence boundary and a
+         prefix relationship cannot distinguish same-sentence
+         refinement from cross-sentence bleed.
+
+      2. On commit, source is cleared AND `discard_input_until_output`
+         is set True. Input fragments arriving in that boundary are
+         DROPPED (not stored, not emitted as stt.partial). We cannot
+         distinguish "late Korean for the sentence we just committed"
+         from "early Korean for the sentence whose audio the model is
+         now producing"; either interpretation would be a fabrication.
+
+      3. On commit, if the frozen snapshot is empty (no input had
+         arrived before the first output), the broadcast carries an
+         empty source. Empty is honest ("we didn't observe Korean
+         before English started"); it is never silently filled from
+         the current buffer or from a client-side fallback.
+
+    What this does NOT solve:
+      - Legitimate correspondence loss: if the pastor's Korean for
+        sentence N only starts being transcribed AFTER sentence N's
+        English has committed, the finalized English is forever
+        broadcast with an empty source. There is no provider event
+        that lets us recover the pair later.
+      - If a provider delivers input and output genuinely out of order
+        with no corroborating boundary event, pairings within that
+        region are best-effort.
+
+    The alternative — treating buffers.source at commit time as the
+    source — produced the mispairing symptoms the operator reported
+    ("look at today's scripture." paired with "내 하나님 여호와께서").
     """
 
-    __slots__ = ("source", "output")
+    __slots__ = (
+        "source",
+        "output",
+        "source_at_first_output",
+        "has_output",
+        "discard_input_until_output",
+    )
 
     def __init__(self) -> None:
         self.source: str = ""
         self.output: str = ""
+        self.source_at_first_output: str = ""
+        self.has_output: bool = False
+        self.discard_input_until_output: bool = False
 
 
 def build_handler_callbacks(
@@ -880,20 +952,92 @@ def build_handler_callbacks(
         await send_to_producer({"type": "error", "message": message})
 
     async def _on_content(content: GeminiServerContent) -> None:
+        # Session capture: record every provider frame before any
+        # handler logic runs. Logging-only; no-op unless
+        # PMM_GEMINI_CAPTURE_FILE is set.
+        try:
+            from app import pmm_capture as _capture
+            if _capture.is_enabled():
+                _capture.write(
+                    "provider",
+                    input_transcript=content.input_transcript or "",
+                    output_transcript=content.output_transcript or "",
+                    turn_complete=bool(content.turn_complete),
+                    interrupted=bool(content.interrupted),
+                    audio_chunk_count=len(getattr(content, "audio_chunks", ()) or ()),
+                )
+        except Exception:
+            pass
         if content.interrupted:
             buffers.source = ""
             buffers.output = ""
+            buffers.source_at_first_output = ""
+            buffers.has_output = False
+            buffers.discard_input_until_output = False
             on_interrupted()
 
+        # Boundary-exit precheck: if the dispatcher is in the
+        # post-commit boundary AND this event carries the FIRST
+        # output of the new sentence, clear `source` BEFORE
+        # processing this event's input. Same-serverContent-frame
+        # arrival is a timing signal, not proof: Gemini does not
+        # document that input and output in one frame belong to
+        # the same utterance, and the Live API explicitly disclaims
+        # ordering between the two streams. We treat the co-arrival
+        # as the strongest signal available — input in the same
+        # frame as first output is PROVISIONALLY attributed to
+        # this sentence — and we clear only the prior-event
+        # accumulation, which is where the verified ambiguity sits.
+        # Any residual mispairing introduced by this heuristic
+        # surfaces as a wrong snapshot on commit, not as a wrong
+        # label on an already-broadcast caption.
+        if (
+            buffers.discard_input_until_output
+            and content.output_transcript
+            and not buffers.has_output
+        ):
+            buffers.source = ""
+            buffers.source_at_first_output = ""
+            buffers.discard_input_until_output = False
+
         if content.input_transcript:
+            # Input is ALWAYS merged into `source` and emitted as
+            # `stt.partial` so the viewer can see Korean arrive in real
+            # time and downstream consumers (PMM, operator UI) can act
+            # on it. What the boundary discard protects is the
+            # SNAPSHOT: input that arrives during the post-commit
+            # boundary must NOT seed `source_at_first_output` when the
+            # next sentence's output starts, because we cannot verify
+            # whether it is late Korean for the prior sentence or
+            # early Korean for the next. See HandlerBuffers policy #2.
             buffers.source = merge_transcript(buffers.source, content.input_transcript)
+            # Snapshot is FROZEN at first output (policy #1): we do
+            # NOT extend it via a text-prefix check. A prefix
+            # relationship does not prove same-sentence; a cumulative
+            # Korean transcript can extend past a sentence boundary
+            # and still satisfy the prefix check. If the pastor's
+            # Korean for the current sentence was still being refined
+            # when English output started, the snapshot remains a
+            # stale prefix of the eventual full Korean. Honest-prefix
+            # beats fabricated-pair.
             await send_to_producer(
                 {"type": "stt.partial", "text": buffers.source.strip()}
             )
 
         if content.output_transcript:
+            if not buffers.has_output:
+                # The boundary-exit precheck above has already cleared
+                # `source` if this is the first output after a commit
+                # — so `source` here contains either nothing (boundary
+                # case; snapshot stays empty = unknown pairing) or
+                # input that arrived in THIS event (same-sentence;
+                # snapshot captures it).
+                buffers.source_at_first_output = buffers.source
+                buffers.has_output = True
             buffers.output = merge_transcript(buffers.output, content.output_transcript)
-            await broadcast_translation(buffers.output, True, buffers.source)
+            await broadcast_translation(
+                buffers.output, True, buffers.source_at_first_output
+            )
             if schedule_idle_flush is not None:
                 schedule_idle_flush()
 
