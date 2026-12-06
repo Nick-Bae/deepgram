@@ -70,6 +70,8 @@ const VIEWER_STALE_SOCKET_MS = 90000;
 const VIEWER_STALE_SOCKET_CHECK_MS = 15000;
 const EN_DUPLICATE_SUPPRESS_MS = 45000;
 
+import { isReviewedDualEmissionTwin } from "./reviewedDualEmission";
+
 function normalizeDisplayText(text: string) {
   return text
     .trim()
@@ -167,6 +169,14 @@ export function useSubtitleSocket(explicitUrl?: string, opts: Options = {}) {
   const displaySpeedRef = useRef(1);
   const highestFinalSeqRef = useRef(0);
   const recentEnTextRef = useRef<Map<string, number>>(new Map());
+  // Reviewed-preview dual-emission dedup. The hybrid backend's
+  // publish_english emits every reviewed caption twice (new-shape +
+  // legacy-shape) and both pass isReviewedMeta on arrival. Without
+  // this map the listener would append two identical rows (or
+  // replace once and append once). Keyed by publication seq →
+  // (normalized text, seenAt). A later segment that genuinely
+  // repeats the same text has a DIFFERENT seq and passes.
+  const recentReviewedBySeqRef = useRef<Map<number, { text: string; seenAt: number }>>(new Map());
 
   // Reviewed preview state (Progressive Manuscript Matcher priority lane)
   const previewShownAtRef = useRef<number | null>(null);
@@ -538,6 +548,23 @@ export function useSubtitleSocket(explicitUrl?: string, opts: Options = {}) {
                   (typeof msg.payload === "string" && msg.payload) ||
                   (typeof msg.text === "string" && msg.text) ||
                   "";
+                // Dual-emission dedup: the hybrid publisher sends new-
+                // shape AND legacy-shape for each publication. Both
+                // carry the same meta.seq. Skip the twin.
+                const metaSeqRaw = (msg.meta as { seq?: unknown }).seq;
+                const seq = typeof metaSeqRaw === "number" ? metaSeqRaw : null;
+                const normalized = normalizeDisplayText(text);
+                if (
+                  isReviewedDualEmissionTwin(
+                    recentReviewedBySeqRef.current,
+                    seq,
+                    normalized,
+                    receivedAt,
+                    EN_DUPLICATE_SUPPRESS_MS,
+                  )
+                ) {
+                  return;
+                }
                 if (msg.meta.kind === "preview") {
                   showReviewedPreview(text.trim(), utteranceId, receivedAt);
                 } else if (msg.meta.kind === "preview_replace") {

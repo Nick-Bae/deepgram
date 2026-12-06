@@ -339,6 +339,11 @@ export default function HostChurchPage() {
   const [targetLang, setTargetLang] = useState("en");
   const [translationEngine, setTranslationEngine] = useState<TranslationEngine>("deepgram");
   const [translationEngineListening, setTranslationEngineListening] = useState(false);
+  // Backend capability map. `null` = not yet fetched (hide the hybrid
+  // option until we know); `false` = server has HYBRID_ENGINE_ENABLED=0
+  // (hide the option and demote any saved hybrid preference back to
+  // the default); `true` = selectable. See /api/capabilities/engines.
+  const [hybridEngineAvailable, setHybridEngineAvailable] = useState<boolean | null>(null);
   const [savingLanguagePair, setSavingLanguagePair] = useState(false);
   const [languagePairSavedAt, setLanguagePairSavedAt] = useState<number | null>(null);
   const [activeRoomId, setActiveRoomId] = useState<string | null>(null);
@@ -494,6 +499,46 @@ export default function HostChurchPage() {
     const matchedMembership = memberships.find((row) => row.orgId === resolvedOrgId || row.slug === slug);
     if (matchedMembership) setSelectedOrgId(matchedMembership.orgId);
   }, [memberships, resolvedOrgId, slug]);
+
+  // Fetch backend engine capability map so the dropdown only offers
+  // engines the server can actually serve. Keeps a selectable option
+  // from silently failing when the operator opens the wrong server
+  // (e.g. a hybrid-disabled prod backend after testing against a
+  // hybrid-enabled local backend).
+  useEffect(() => {
+    let cancelled = false;
+    (async () => {
+      try {
+        const res = await fetch(`${API_URL}/api/capabilities/engines`, { cache: "no-store" });
+        if (!res.ok) throw new Error(`capabilities: HTTP ${res.status}`);
+        const caps: unknown = await res.json();
+        if (cancelled) return;
+        const hybrid =
+          caps && typeof caps === "object" && "deepgram-plus-gemini" in (caps as Record<string, unknown>)
+            ? Boolean((caps as Record<string, unknown>)["deepgram-plus-gemini"])
+            : false;
+        setHybridEngineAvailable(hybrid);
+      } catch {
+        // No capability info — treat hybrid as unavailable on this
+        // server. The three default-on engines remain selectable.
+        if (!cancelled) setHybridEngineAvailable(false);
+      }
+    })();
+    return () => {
+      cancelled = true;
+    };
+  }, []);
+
+  // If the current engine selection is hybrid but the server reports
+  // hybrid as unavailable, demote to the default so the host isn't
+  // stuck pointing at a failing endpoint. Keeps the saved localStorage
+  // preference unchanged — a server where hybrid is enabled will
+  // honor it on the next session.
+  useEffect(() => {
+    if (hybridEngineAvailable === false && translationEngine === "deepgram-plus-gemini") {
+      setTranslationEngine("deepgram");
+    }
+  }, [hybridEngineAvailable, translationEngine]);
 
   useEffect(() => {
     if (selectedPlan !== null && selectablePaidPlans.includes(selectedPlan)) return;
@@ -2841,6 +2886,9 @@ export default function HostChurchPage() {
                             <option value="deepgram">Deepgram + GPT</option>
                             <option value="openai-realtime-translate">OpenAI Realtime Translate</option>
                             <option value="gemini-live-translate">Gemini Live Translate</option>
+                            {hybridEngineAvailable ? (
+                              <option value="deepgram-plus-gemini">Deepgram+Gemini</option>
+                            ) : null}
                           </select>
                         </label>
                         {hasUnsavedLanguagePair ? (

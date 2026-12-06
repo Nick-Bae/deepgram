@@ -17,7 +17,7 @@ type StartOptions = {
   sourceLang?: string;
   targetLang?: string;
   earlyCommit?: boolean;
-  engine?: "deepgram" | "openai-realtime-translate" | "gemini-live-translate";
+  engine?: "deepgram" | "openai-realtime-translate" | "gemini-live-translate" | "deepgram-plus-gemini";
   orgId?: string;
   roomId?: string;
   serviceKey?: string;
@@ -67,7 +67,9 @@ function wsDeepgramURL(opts?: StartOptions, streamContext?: StreamContext) {
     ? "/ws/stt/openai-realtime-translate"
     : opts?.engine === "gemini-live-translate"
       ? "/ws/stt/gemini-live-translate"
-      : "/ws/stt/deepgram";
+      : opts?.engine === "deepgram-plus-gemini"
+        ? "/ws/stt/hybrid-deepgram-gemini"
+        : "/ws/stt/deepgram";
   const params = new URLSearchParams();
   const src = sanitizeLang(opts?.sourceLang);
   const tgt = sanitizeLang(opts?.targetLang);
