@@ -48,7 +48,10 @@ const explicitHost = (process.env.BACKEND_HOST || '').trim();
 const autoDetect = /^(1|true|yes)$/i.test((process.env.AUTO_DETECT_BACKEND_IP || '').trim());
 const runningInWsl = isWslEnvironment();
 const detectedIp = autoDetect ? getPreferredNetworkIP() : null;
-const ip = explicitHost || (runningInWsl ? 'localhost' : (detectedIp || 'localhost'));
+// Use an explicit IPv4 loopback in WSL. Some Windows browsers resolve
+// `localhost` to ::1 first while uvicorn is listening on IPv4, leaving fetch
+// preflights pending until the frontend timeout expires.
+const ip = explicitHost || (runningInWsl ? '127.0.0.1' : (detectedIp || 'localhost'));
 const envPath = path.join(__dirname, '../.env.local');
 
 function upsertEnvVars(envFilePath, updates) {
@@ -92,10 +95,9 @@ if (ip === 'localhost') {
   const hint = autoDetect
     ? '\nTip: pass BACKEND_HOST=<LAN_IP> if you are opening frontend from another device.'
     : '';
-  const wslHint = runningInWsl && !explicitHost
-    ? '\nWSL detected: using localhost avoids unstable WSL private IPs like 172.x.x.x.'
-    : '';
+  const wslHint = '';
   console.log(`⚠️ .env.local updated with localhost default:\n${envContent}${wslHint}${hint}`);
 } else {
-  console.log(`✅ .env.local updated with detected IP (${ip}):\n${envContent}`);
+  const source = runningInWsl && !explicitHost ? 'WSL IPv4 loopback' : 'detected IP';
+  console.log(`✅ .env.local updated with ${source} (${ip}):\n${envContent}`);
 }
