@@ -1,11 +1,12 @@
 import type { TranslationEngine } from "../components/TranslationBox";
 
 /**
- * Operator rule: Gemini Live Translate is the default engine for new sessions.
- * Deepgram + GPT and OpenAI Realtime Translate remain manually selectable;
- * the selector always offers all three options. No silent fallback.
+ * Operator rule: Deepgram + GPT is the default engine for new sessions.
+ * OpenAI Realtime Translate, Gemini Live Translate, and Deepgram+Gemini
+ * remain manually selectable; the selector always offers all four options.
+ * No silent fallback.
  */
-export const DEFAULT_TRANSLATION_ENGINE: TranslationEngine = "gemini-live-translate";
+export const DEFAULT_TRANSLATION_ENGINE: TranslationEngine = "deepgram";
 
 export const TRANSLATION_ENGINE_STORAGE_KEY = "wt.translationEngine";
 
@@ -63,11 +64,10 @@ export function storeEngine(
  *
  * Preference order:
  *   1. A valid value previously stored by the operator (localStorage).
- *   2. The DEFAULT_TRANSLATION_ENGINE (Gemini Live Translate).
+ *   2. The DEFAULT_TRANSLATION_ENGINE (Deepgram + GPT).
  *
  * This function never falls back silently to a different provider. The
- * default ("gemini-live-translate") is applied only when no valid stored
- * value exists.
+ * default ("deepgram") is applied only when no valid stored value exists.
  */
 export function resolveInitialEngine(
   storage: EnginePreferenceStorage | null | undefined,

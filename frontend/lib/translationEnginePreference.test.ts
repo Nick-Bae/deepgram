@@ -26,8 +26,8 @@ function makeMemoryStorage(initial: Record<string, string> = {}): EnginePreferen
   };
 }
 
-test("default engine is Gemini Live Translate (operator rule 2026-11-25)", () => {
-  assert.equal(DEFAULT_TRANSLATION_ENGINE, "gemini-live-translate");
+test("default engine is Deepgram + GPT (preserves main's default)", () => {
+  assert.equal(DEFAULT_TRANSLATION_ENGINE, "deepgram");
 });
 
 test("isTranslationEngine accepts all three preserved engines", () => {
@@ -45,14 +45,14 @@ test("isTranslationEngine rejects unknown or non-string values", () => {
   assert.equal(isTranslationEngine({}), false);
 });
 
-test("resolveInitialEngine returns Gemini when storage is empty", () => {
+test("resolveInitialEngine returns Deepgram when storage is empty", () => {
   const storage = makeMemoryStorage();
-  assert.equal(resolveInitialEngine(storage), "gemini-live-translate");
+  assert.equal(resolveInitialEngine(storage), "deepgram");
 });
 
-test("resolveInitialEngine returns Gemini when storage is unavailable", () => {
-  assert.equal(resolveInitialEngine(null), "gemini-live-translate");
-  assert.equal(resolveInitialEngine(undefined), "gemini-live-translate");
+test("resolveInitialEngine returns Deepgram when storage is unavailable", () => {
+  assert.equal(resolveInitialEngine(null), "deepgram");
+  assert.equal(resolveInitialEngine(undefined), "deepgram");
 });
 
 test("resolveInitialEngine honors a previously stored Deepgram selection", () => {
@@ -73,7 +73,7 @@ test("resolveInitialEngine falls back to default (not silently to another provid
   const storage = makeMemoryStorage({
     [TRANSLATION_ENGINE_STORAGE_KEY]: "anthropic-claude", // not a valid engine
   });
-  assert.equal(resolveInitialEngine(storage), "gemini-live-translate");
+  assert.equal(resolveInitialEngine(storage), "deepgram");
 });
 
 test("resolveInitialEngine falls back to default when storage throws on read", () => {
@@ -85,7 +85,7 @@ test("resolveInitialEngine falls back to default when storage throws on read", (
       /* unused */
     },
   };
-  assert.equal(resolveInitialEngine(throwingStorage), "gemini-live-translate");
+  assert.equal(resolveInitialEngine(throwingStorage), "deepgram");
 });
 
 test("storeEngine persists each of the three valid engines", () => {
@@ -132,23 +132,23 @@ test("loadStoredEngine returns null (not a different provider) when value is cor
   assert.equal(loadStoredEngine(storage), null);
 });
 
-test("round-trip: operator stores Deepgram → next session resolves to Deepgram (manual rollback preserved)", () => {
+test("round-trip: operator stores Gemini → next session resolves to Gemini (saved preference preserved)", () => {
   const storage = makeMemoryStorage();
-  // Simulate operator starting on Gemini (default)
-  assert.equal(resolveInitialEngine(storage), "gemini-live-translate");
-  // Operator manually switches to Deepgram + GPT
-  storeEngine(storage, "deepgram");
-  // Next page load must honor the manual selection
+  // Simulate operator starting on Deepgram (default)
   assert.equal(resolveInitialEngine(storage), "deepgram");
-  // Operator can switch back to Gemini
+  // Operator manually switches to Gemini Live Translate
   storeEngine(storage, "gemini-live-translate");
+  // Next page load must honor the manual selection
   assert.equal(resolveInitialEngine(storage), "gemini-live-translate");
+  // Operator can switch back to Deepgram
+  storeEngine(storage, "deepgram");
+  assert.equal(resolveInitialEngine(storage), "deepgram");
 });
 
-test("SSR + hydration pattern: server renders default; client effect reads saved Deepgram", () => {
+test("SSR + hydration pattern: server renders default; client effect reads saved Gemini", () => {
   // Simulates the host page's initialization flow for the case where the
-  // operator previously stored "deepgram" and the page is next rendered
-  // via Next.js SSR or hydration.
+  // operator previously stored "gemini-live-translate" and the page is
+  // next rendered via Next.js SSR or hydration.
   //
   // Step 1 — SSR render (no window): must return the SSR-safe default so
   // server and client's FIRST render produce the same HTML (no hydration
@@ -161,29 +161,29 @@ test("SSR + hydration pattern: server renders default; client effect reads saved
     "SSR must not read localStorage; loadStoredEngine(null) must return null.",
   );
   // Host page's initial useState value is DEFAULT_TRANSLATION_ENGINE — i.e.
-  // the component renders "gemini-live-translate" on both server and client
+  // the component renders "deepgram" on both server and client
   // during hydration, regardless of what is stored.
   const hydrationInitial = DEFAULT_TRANSLATION_ENGINE;
-  assert.equal(hydrationInitial, "gemini-live-translate");
+  assert.equal(hydrationInitial, "deepgram");
 
   // Step 2 — client post-mount effect (window now defined). Reads the
-  // saved Deepgram preference and calls setState with it.
+  // saved Gemini preference and calls setState with it.
   const clientStorage = makeMemoryStorage({
-    [TRANSLATION_ENGINE_STORAGE_KEY]: "deepgram",
+    [TRANSLATION_ENGINE_STORAGE_KEY]: "gemini-live-translate",
   });
   const synced = loadStoredEngine(clientStorage);
   assert.equal(
     synced,
-    "deepgram",
-    "After hydration, the client effect must read the stored Deepgram preference.",
+    "gemini-live-translate",
+    "After hydration, the client effect must read the stored Gemini preference.",
   );
-  // The host component will setTranslationEngine("deepgram") in this case,
-  // triggering a re-render with the saved selection. The saved selection
-  // is NOT applied during the SSR/hydration render, so there is no
+  // The host component will setTranslationEngine("gemini-live-translate") in
+  // this case, triggering a re-render with the saved selection. The saved
+  // selection is NOT applied during the SSR/hydration render, so there is no
   // hydration mismatch.
 });
 
-test("SSR + hydration: no saved preference → stays on Gemini default without applying a different engine", () => {
+test("SSR + hydration: no saved preference → stays on Deepgram default without applying a different engine", () => {
   // With no prior selection, the post-mount effect reads null and leaves
   // state at the default. The operator must not be silently re-routed to
   // a different provider by this flow.
@@ -191,10 +191,10 @@ test("SSR + hydration: no saved preference → stays on Gemini default without a
   const synced = loadStoredEngine(emptyStorage);
   assert.equal(synced, null);
   // Host page state remains at DEFAULT_TRANSLATION_ENGINE.
-  assert.equal(DEFAULT_TRANSLATION_ENGINE, "gemini-live-translate");
+  assert.equal(DEFAULT_TRANSLATION_ENGINE, "deepgram");
 });
 
-test("SSR + hydration: corrupted localStorage value → stays on Gemini default (no silent switch)", () => {
+test("SSR + hydration: corrupted localStorage value → stays on Deepgram default (no silent switch)", () => {
   // If localStorage contains an unknown value (user intervention, old UI
   // state, etc.), the client effect must not accept it as an engine and
   // must not silently redirect to a different provider.
