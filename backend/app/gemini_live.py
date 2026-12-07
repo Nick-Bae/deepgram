@@ -847,11 +847,28 @@ class HandlerBuffers:
     mutates `source`/`output` across invocations.
     """
 
-    __slots__ = ("source", "output")
+    # The hybrid Deepgram+Gemini handler in main.py reads and writes
+    # three additional fields across the Gemini-leg idle-flush path
+    # (source_at_first_output, has_output, discard_input_until_output).
+    # Default values for all three are safe when the gemini_live
+    # dispatch loop does not populate them: the hybrid commit path
+    # reads source_at_first_output.strip() and tolerates an empty
+    # string. The 2026-12-07 outage was caused by these fields being
+    # absent from __slots__; see test_hybrid_handler_buffers_slots.
+    __slots__ = (
+        "source",
+        "output",
+        "source_at_first_output",
+        "has_output",
+        "discard_input_until_output",
+    )
 
     def __init__(self) -> None:
         self.source: str = ""
         self.output: str = ""
+        self.source_at_first_output: str = ""
+        self.has_output: bool = False
+        self.discard_input_until_output: bool = False
 
 
 def build_handler_callbacks(
@@ -883,7 +900,29 @@ def build_handler_callbacks(
         if content.interrupted:
             buffers.source = ""
             buffers.output = ""
+            # Reset the three per-sentence snapshot fields too, so the
+            # next sentence starts clean. See HandlerBuffers slot
+            # comment for the source-pairing policy.
+            buffers.source_at_first_output = ""
+            buffers.has_output = False
+            buffers.discard_input_until_output = False
             on_interrupted()
+
+        # Boundary-exit precheck: when the previous sentence's commit
+        # asked us to discard input until the NEXT sentence's first
+        # output arrives, and this content carries that first output,
+        # drop whatever `source` has accumulated since the commit —
+        # we cannot verify whether it is late Korean for the prior
+        # sentence or early Korean for the next, and either label
+        # would be a fabrication. Honest-empty beats mislabeled.
+        if (
+            buffers.discard_input_until_output
+            and content.output_transcript
+            and not buffers.has_output
+        ):
+            buffers.source = ""
+            buffers.source_at_first_output = ""
+            buffers.discard_input_until_output = False
 
         if content.input_transcript:
             buffers.source = merge_transcript(buffers.source, content.input_transcript)
@@ -893,6 +932,15 @@ def build_handler_callbacks(
 
         if content.output_transcript:
             buffers.output = merge_transcript(buffers.output, content.output_transcript)
+            # Snapshot the Korean source at the moment English production
+            # STARTS for this sentence. The snapshot is FROZEN until the
+            # next commit — we do NOT extend it as more Korean arrives,
+            # because a cumulative Korean transcript can extend past a
+            # sentence boundary and pairing it with this sentence's
+            # English would mispair. Honest-prefix beats fabricated-pair.
+            if not buffers.has_output:
+                buffers.source_at_first_output = buffers.source.strip()
+                buffers.has_output = True
             await broadcast_translation(buffers.output, True, buffers.source)
             if schedule_idle_flush is not None:
                 schedule_idle_flush()
