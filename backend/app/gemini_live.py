@@ -847,11 +847,28 @@ class HandlerBuffers:
     mutates `source`/`output` across invocations.
     """
 
-    __slots__ = ("source", "output")
+    # The hybrid Deepgram+Gemini handler in main.py reads and writes
+    # three additional fields across the Gemini-leg idle-flush path
+    # (source_at_first_output, has_output, discard_input_until_output).
+    # Default values for all three are safe when the gemini_live
+    # dispatch loop does not populate them: the hybrid commit path
+    # reads source_at_first_output.strip() and tolerates an empty
+    # string. The 2026-12-07 outage was caused by these fields being
+    # absent from __slots__; see test_hybrid_handler_buffers_slots.
+    __slots__ = (
+        "source",
+        "output",
+        "source_at_first_output",
+        "has_output",
+        "discard_input_until_output",
+    )
 
     def __init__(self) -> None:
         self.source: str = ""
         self.output: str = ""
+        self.source_at_first_output: str = ""
+        self.has_output: bool = False
+        self.discard_input_until_output: bool = False
 
 
 def build_handler_callbacks(
