@@ -386,7 +386,7 @@ export function useSubtitleSocket(explicitUrl?: string, opts: Options = {}) {
     let prefixText = current?.seq === seq ? current.prefixText : "";
     if (prefixSeq === null) {
       const previous = enDisplayRef.current[enDisplayRef.current.length - 1];
-      if (previous?.seq !== null && previous.seq < seq && !hasStrongSentenceEnding(previous.text)) {
+      if (previous && previous.seq !== null && previous.seq < seq && !hasStrongSentenceEnding(previous.text)) {
         prefixSeq = previous.seq;
         prefixText = previous.text;
       }
