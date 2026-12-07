@@ -5923,6 +5923,11 @@ async def ws_stt_hybrid_deepgram_gemini(websocket: WebSocket):
         preview_suppress_reason = hybrid.gemini_turn_should_suppress()
         if preview_suppress_reason is not None:
             hybrid.mark_gemini_turn_tainted()
+            print(
+                f"[HYBRID-DIAG][gemini-decision] decision=suppress "
+                f"reason={preview_suppress_reason} partial={partial} "
+                f"en={clean[:60]!r} ko={clean_src[:60]!r}"
+            )
             if _pub_tracer.enabled:
                 _pub_tracer.emit(
                     provider="gemini",
@@ -6004,7 +6009,15 @@ async def ws_stt_hybrid_deepgram_gemini(websocket: WebSocket):
         nonlocal flush_task
         text = _buffers.output.strip()
         if not text:
+            print(
+                f"[HYBRID-DIAG][commit-output] reason={reason} "
+                f"text_len=0 note=empty-buffer-skip"
+            )
             return
+        print(
+            f"[HYBRID-DIAG][commit-output] reason={reason} "
+            f"text_len={len(text)} text={text[:60]!r}"
+        )
         src_text = _buffers.source_at_first_output.strip()
         _buffers.output = ""
         _buffers.source = ""

@@ -202,6 +202,7 @@ class HybridSession:
         tainted lifecycle (see `gemini_turn_should_suppress` below).
         """
         self.preview_active_seg_id = seg_id
+        print(f"[HYBRID-DIAG][preview-shown] seg_id={seg_id}")
 
     def note_preview_cleared(self) -> None:
         """Preview cleared (deviation). Future Gemini broadcasts in a
@@ -209,7 +210,9 @@ class HybridSession:
         remains tainted until its own commit — the final should still
         not reach the screen alongside whatever replaced the preview.
         """
+        prev = self.preview_active_seg_id
         self.preview_active_seg_id = None
+        print(f"[HYBRID-DIAG][preview-cleared] prev_seg_id={prev}")
 
     def note_confirmed(self, _seg_id: str) -> None:
         """Deepgram matcher confirmed the segment. The preview window
@@ -219,6 +222,7 @@ class HybridSession:
         must NOT make the delayed Gemini final eligible again.
         """
         self.preview_active_seg_id = None
+        print(f"[HYBRID-DIAG][preview-confirmed] seg_id={_seg_id}")
 
     def gemini_turn_should_suppress(self) -> Optional[str]:
         """Return a suppress-reason string when the current Gemini
@@ -245,7 +249,13 @@ class HybridSession:
         about to be suppressed because of the preview rule. Persists
         across the confirm → final boundary within one Gemini turn.
         """
+        already = self.gemini_turn_tainted_by_preview
         self.gemini_turn_tainted_by_preview = True
+        if not already:
+            print(
+                f"[HYBRID-DIAG][taint-set] "
+                f"active_seg_id={self.preview_active_seg_id}"
+            )
 
     def clear_gemini_turn_taint(self) -> None:
         """Called by `_commit_output` in the hybrid handler — the
@@ -253,7 +263,10 @@ class HybridSession:
         idle flush). The NEXT Gemini turn starts fresh and is
         eligible to publish normally when no preview is active.
         """
+        was = self.gemini_turn_tainted_by_preview
         self.gemini_turn_tainted_by_preview = False
+        if was:
+            print(f"[HYBRID-DIAG][taint-clear] was_tainted=True")
 
     async def publish_english(
         self,
@@ -326,6 +339,12 @@ class HybridSession:
                 return False
 
         assigned_seq = self.next_seq()
+        print(
+            f"[HYBRID-DIAG][publish] provider={provider} "
+            f"partial={partial} mode={mode} seq={assigned_seq} "
+            f"seg_id={reviewed_segment_id} "
+            f"en={clean[:60]!r} ko={clean_src[:60]!r}"
+        )
         meta_payload: dict[str, Any] = {
             "mode": mode,
             "partial": partial,
