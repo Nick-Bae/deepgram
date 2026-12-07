@@ -180,6 +180,31 @@ APP_DISPLAY_SPEED = {"speed": 1.0}
 # flag so the frontend can hide the option when disabled.
 HYBRID_ENGINE_ENABLED = _env_bool("HYBRID_ENGINE_ENABLED", False)
 
+# Idle-flush timing for the Gemini leg of the hybrid engine (and the
+# plain /ws/stt/gemini-live-translate endpoint if it ever reaches its
+# _schedule_idle_flush branch). GEMINI_LIVE_IDLE_FLUSH_MS is the base
+# window after which an unchanged English output buffer is committed.
+# GEMINI_LIVE_MID_SENTENCE_GRACE_MS is a bounded extension when the
+# base window elapses and the buffer does not end on a sentence
+# boundary — Gemini is given this much more time to continue before
+# the server commits mid-sentence. Hard cap on total wait = IDLE +
+# GRACE; no text is ever held indefinitely. Both referenced inside
+# the hybrid handler's _schedule_idle_flush closure at lines ~6020-
+# 6024; their absence is a runtime NameError the first time Gemini
+# output goes idle.
+GEMINI_LIVE_IDLE_FLUSH_MS = _env_int(
+    "GEMINI_LIVE_IDLE_FLUSH_MS",
+    1000,
+    min_value=200,
+    max_value=5000,
+)
+GEMINI_LIVE_MID_SENTENCE_GRACE_MS = _env_int(
+    "GEMINI_LIVE_MID_SENTENCE_GRACE_MS",
+    1500,
+    min_value=0,
+    max_value=5000,
+)
+
 ROOM_IDLE_TIMEOUT_SEC = int(os.getenv("ROOM_IDLE_TIMEOUT_SEC", "900"))  # 15 min
 ROOM_MAX_DURATION_SEC = int(os.getenv("ROOM_MAX_DURATION_SEC", "10800"))  # 3 hours
 ROOM_SWEEPER_INTERVAL_SEC = int(os.getenv("ROOM_SWEEPER_INTERVAL_SEC", "60"))

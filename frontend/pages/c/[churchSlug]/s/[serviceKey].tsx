@@ -659,9 +659,9 @@ export default function ChurchServiceListenerPage() {
               width: "min(1800px, 90vw)",
               display: "flex",
               flexDirection: "column",
-              alignItems: "center",
+              alignItems: "stretch",
               gap: "0.5em",
-              textAlign: "center",
+              textAlign: "left",
             }}
           >
             {subtitleLines.length > 0 ? (
@@ -714,7 +714,7 @@ export default function ChurchServiceListenerPage() {
             alignItems: "center",
             justifyContent: "center",
             padding: "12vh 7vw 14vh",
-            textAlign: "center",
+            textAlign: "left",
             zIndex: 8,
           }}
         >
@@ -739,6 +739,8 @@ export default function ChurchServiceListenerPage() {
             <div
               style={{
                 marginTop: "2rem",
+                width: "min(1400px, 92vw)",
+                textAlign: "left",
                 display: "flex",
                 flexDirection: "column",
                 gap: "0.3em",
