@@ -1,8 +1,20 @@
 // utils/useSubtitleSocket.ts
-import { useEffect, useMemo, useRef, useState } from "react";
+import { useEffect, useLayoutEffect, useMemo, useRef, useState } from "react";
 import { appendStreamContextToUrl, resolveStreamContext, type StreamContext } from "./streamContext";
 import { API_URL, enforceSecureProtocol } from "./urls";
 import { isTerminalRoomClose } from "../lib/wsCloseClassify";
+import {
+  admitImmediateCaption,
+  composeDisplayLines,
+  isGeminiFinal,
+  isGeminiTranslation,
+  isReviewedPreviewDualEmission,
+  hasStrongSentenceEnding,
+  joinCaptionContinuation,
+  normalizeTranslationMessage,
+  pendingPartialPrecedesFinal,
+  type CaptionEntry,
+} from "./geminiImmediateCaptions";
 
 type InterimKR = { type: "interim_kr"; text: string };
 type FinalKR   = { type: "final_kr";  text: string };
@@ -45,14 +57,17 @@ function isReviewedMeta(meta: Translation["meta"]): meta is ReviewedMeta {
 }
 type DisplayConfig = { type: "display_config"; speed?: number; speedFactor?: number };
 type TranslatedAudio = { type: "translated_audio"; data: string; sampleRate?: number; provider?: string };
+type GeminiPreviewClear = { type: "gemini_preview_clear"; seq?: number; previewEpoch?: number; roomId?: string };
 
 function isInterim(m: any): m is InterimKR { return m && m.type === "interim_kr" && typeof m.text === "string"; }
 function isFinalKR(m: any): m is FinalKR   { return m && m.type === "final_kr"  && typeof m.text === "string"; }
 function isFastFinal(m: any): m is FastFinal { return m && m.type === "fast_final" && typeof m.en === "string"; }
-function isTranslation(m: any): m is Translation { return m && m.type === "translation"; }
 function isDisplayConfig(m: any): m is DisplayConfig { return m && m.type === "display_config"; }
 function isTranslatedAudio(m: any): m is TranslatedAudio {
   return m && m.type === "translated_audio" && typeof m.data === "string";
+}
+function isGeminiPreviewClear(m: any): m is GeminiPreviewClear {
+  return m && m.type === "gemini_preview_clear";
 }
 
 type Options = {
@@ -69,8 +84,11 @@ type Options = {
 const VIEWER_STALE_SOCKET_MS = 90000;
 const VIEWER_STALE_SOCKET_CHECK_MS = 15000;
 const EN_DUPLICATE_SUPPRESS_MS = 45000;
-
-import { isReviewedDualEmissionTwin } from "./reviewedDualEmission";
+// Build-time feature switch. A frontend rebuild is required when this changes.
+const GEMINI_IMMEDIATE_FINALS = process.env.NEXT_PUBLIC_GEMINI_IMMEDIATE_FINALS === "1";
+const VIEWER_LATENCY_TRACE = process.env.NEXT_PUBLIC_VIEWER_LATENCY_TRACE === "1";
+const GEMINI_STREAMING_VIEWER = process.env.NEXT_PUBLIC_GEMINI_STREAMING_VIEWER !== "0";
+const GEMINI_PARTIAL_THROTTLE_MS = 120;
 
 function normalizeDisplayText(text: string) {
   return text
@@ -158,7 +176,7 @@ export function useSubtitleSocket(explicitUrl?: string, opts: Options = {}) {
   }
 
   // --- English display pacing state ---
-  type DisplayEntry = { id: number; seq: number | null; text: string; addedAt: number };
+  type DisplayEntry = CaptionEntry;
   const enQueueRef = useRef<DisplayEntry[]>([]);
   const enDisplayRef = useRef<DisplayEntry[]>([]);
   const nextSlotAtRef = useRef(0);
@@ -168,20 +186,42 @@ export function useSubtitleSocket(explicitUrl?: string, opts: Options = {}) {
   const avgEnIntervalRef = useRef<number | null>(null);
   const displaySpeedRef = useRef(1);
   const highestFinalSeqRef = useRef(0);
-  const recentEnTextRef = useRef<Map<string, number>>(new Map());
-  // Reviewed-preview dual-emission dedup. The hybrid backend's
-  // publish_english emits every reviewed caption twice (new-shape +
-  // legacy-shape) and both pass isReviewedMeta on arrival. Without
-  // this map the listener would append two identical rows (or
-  // replace once and append once). Keyed by publication seq →
-  // (normalized text, seenAt). A later segment that genuinely
-  // repeats the same text has a DIFFERENT seq and passes.
-  const recentReviewedBySeqRef = useRef<Map<number, { text: string; seenAt: number }>>(new Map());
+  // Normalized-text → { seenAt, seq } map used to dedup repeat
+  // broadcasts within EN_DUPLICATE_SUPPRESS_MS. Pairing the timestamp
+  // with the owning seq preserves duplicate-delivery protection for
+  // two shapes of the same final (same seq + same text) while
+  // allowing the pastor to legitimately repeat a sentence in a later
+  // segment (different seq + same text).
+  const recentEnTextRef = useRef<Map<string, { seenAt: number; seq: number | null }>>(new Map());
+  const pendingDomTraceRef = useRef<Map<number, {
+    receivedAt: number;
+    revision: number;
+    expected: string[];
+    queueDepth: number;
+    hidden: boolean;
+  }>>(new Map());
+  type GeminiPreview = {
+    seq: number;
+    revision: number;
+    previewEpoch: number;
+    text: string;
+    prefixSeq: number | null;
+    prefixText: string;
+  };
+  const geminiPreviewRef = useRef<GeminiPreview | null>(null);
+  const pendingGeminiPartialRef = useRef<GeminiPreview | null>(null);
+  const geminiPartialTimerRef = useRef<number | null>(null);
+  const geminiPartialGenerationRef = useRef(0);
+  const geminiFinalContinuationRef = useRef<Map<number, { prefixSeq: number; prefixText: string }>>(new Map());
 
   // Reviewed preview state (Progressive Manuscript Matcher priority lane)
   const previewShownAtRef = useRef<number | null>(null);
   const previewLineIdRef = useRef<number | null>(null);
   const previewUtteranceIdRef = useRef<string | null>(null);
+
+  function syncEnglishLines() {
+    setEnLines(composeDisplayLines(enDisplayRef.current, geminiPreviewRef.current, maxLines));
+  }
 
   function pushLine(setter: React.Dispatch<React.SetStateAction<string[]>>, text: string) {
     setter((prev) => prev.concat(text).slice(-maxLines));
@@ -244,7 +284,7 @@ export function useSubtitleSocket(explicitUrl?: string, opts: Options = {}) {
         const stamped = entries.map((e) => ({ ...e, addedAt: preservedAddedAt }));
         enDisplayRef.current.splice(start, end - start, ...stamped);
         enDisplayRef.current = enDisplayRef.current.slice(-maxLines);
-        setEnLines(enDisplayRef.current.map((e) => e.text));
+        syncEnglishLines();
         return true;
       }
       if (enDisplayRef.current[i].seq !== seq) break;
@@ -265,8 +305,8 @@ export function useSubtitleSocket(explicitUrl?: string, opts: Options = {}) {
     const entry = { ...next, addedAt: now };
     enDisplayRef.current = enDisplayRef.current.concat(entry).slice(-maxLines);
     const normalized = normalizeDisplayText(entry.text);
-    if (normalized) recentEnTextRef.current.set(normalized, now);
-    setEnLines(enDisplayRef.current.map((e) => e.text));
+    if (normalized) recentEnTextRef.current.set(normalized, { seenAt: now, seq: entry.seq });
+    syncEnglishLines();
 
     const dwell = computeLingerMs(entry.text);
     nextSlotAtRef.current = now + dwell;
@@ -276,17 +316,28 @@ export function useSubtitleSocket(explicitUrl?: string, opts: Options = {}) {
   function enqueueEnglish(seq: number | null, lines: string[]) {
     if (!lines.length) return;
     const now = Date.now();
-    for (const [text, seenAt] of recentEnTextRef.current) {
-      if (now - seenAt > EN_DUPLICATE_SUPPRESS_MS) recentEnTextRef.current.delete(text);
+    for (const [text, meta] of recentEnTextRef.current) {
+      if (now - meta.seenAt > EN_DUPLICATE_SUPPRESS_MS) recentEnTextRef.current.delete(text);
     }
     const filteredLines = lines.filter((line) => {
       const normalized = normalizeDisplayText(line);
       if (!normalized) return false;
-      const recentlyShownAt = recentEnTextRef.current.get(normalized);
-      if (recentlyShownAt && now - recentlyShownAt < EN_DUPLICATE_SUPPRESS_MS) return false;
-      const queued = enQueueRef.current.some((entry) => normalizeDisplayText(entry.text) === normalized);
+      // Seq-aware dedup: suppress only when the SAME seq has already
+      // been seen with this text (duplicate delivery — e.g. the backend
+      // emits both the new-shape and legacy-shape copy of a reviewed
+      // final). A different seq with the same text is the pastor
+      // legitimately repeating the sentence in a later segment and
+      // must pass. Preview entries carry seq=null and are handled by
+      // the in-place preview-replacement path above, so the null
+      // vs. null case never reaches here under current flows.
+      const recentlyShown = recentEnTextRef.current.get(normalized);
+      if (recentlyShown && now - recentlyShown.seenAt < EN_DUPLICATE_SUPPRESS_MS
+          && recentlyShown.seq === seq) return false;
+      const queued = enQueueRef.current.some((entry) =>
+        normalizeDisplayText(entry.text) === normalized && entry.seq === seq);
       if (queued) return false;
-      const displayed = enDisplayRef.current.some((entry) => normalizeDisplayText(entry.text) === normalized);
+      const displayed = enDisplayRef.current.some((entry) =>
+        normalizeDisplayText(entry.text) === normalized && entry.seq === seq);
       return !displayed;
     });
     if (!filteredLines.length) return;
@@ -306,6 +357,182 @@ export function useSubtitleSocket(explicitUrl?: string, opts: Options = {}) {
     enQueueRef.current.push(...entries);
     scheduleDrain();
   }
+
+  function cancelPendingGeminiPartial() {
+    geminiPartialGenerationRef.current += 1;
+    pendingGeminiPartialRef.current = null;
+    if (geminiPartialTimerRef.current !== null) {
+      clearTimeout(geminiPartialTimerRef.current);
+      geminiPartialTimerRef.current = null;
+    }
+  }
+
+  function applyPendingGeminiPartial(generation: number) {
+    if (generation !== geminiPartialGenerationRef.current) return;
+    geminiPartialTimerRef.current = null;
+    const pending = pendingGeminiPartialRef.current;
+    pendingGeminiPartialRef.current = null;
+    if (!pending || pending.seq <= highestFinalSeqRef.current) return;
+    const current = geminiPreviewRef.current;
+    if (current && pending.seq < current.seq) return;
+    geminiPreviewRef.current = pending;
+    syncEnglishLines();
+  }
+
+  function scheduleGeminiPartial(seq: number, revision: number, previewEpoch: number, text: string) {
+    const current = geminiPreviewRef.current;
+    if (seq <= highestFinalSeqRef.current || (current && seq < current.seq)) return;
+    let prefixSeq: number | null = current?.seq === seq ? current.prefixSeq : null;
+    let prefixText = current?.seq === seq ? current.prefixText : "";
+    if (prefixSeq === null) {
+      const previous = enDisplayRef.current[enDisplayRef.current.length - 1];
+      if (previous?.seq !== null && previous.seq < seq && !hasStrongSentenceEnding(previous.text)) {
+        prefixSeq = previous.seq;
+        prefixText = previous.text;
+      }
+    }
+    pendingGeminiPartialRef.current = {
+      seq,
+      revision,
+      previewEpoch,
+      prefixSeq,
+      prefixText,
+      text: joinCaptionContinuation(prefixText, text),
+    };
+    if (geminiPartialTimerRef.current !== null) return;
+    const generation = geminiPartialGenerationRef.current;
+    geminiPartialTimerRef.current = window.setTimeout(
+      () => applyPendingGeminiPartial(generation),
+      GEMINI_PARTIAL_THROTTLE_MS,
+    );
+  }
+
+  function clearGeminiPreview(seq?: number, previewEpoch?: number) {
+    const current = geminiPreviewRef.current;
+    const pending = pendingGeminiPartialRef.current;
+    if (typeof seq === "number") {
+      if ((!current || current.seq !== seq) && (!pending || pending.seq !== seq)) return;
+      if (current && current.seq > seq) return;
+    }
+    if (typeof previewEpoch === "number") {
+      const matchesCurrent = current?.previewEpoch === previewEpoch;
+      const matchesPending = pending?.previewEpoch === previewEpoch;
+      if (!matchesCurrent && !matchesPending) return;
+    }
+    cancelPendingGeminiPartial();
+    if (!current ||
+      (typeof seq === "number" && current.seq !== seq) ||
+      (typeof previewEpoch === "number" && current.previewEpoch !== previewEpoch)) return;
+    geminiPreviewRef.current = null;
+    geminiFinalContinuationRef.current.clear();
+    syncEnglishLines();
+  }
+
+  function admitGeminiFinalImmediately(
+    seq: number,
+    revision: number,
+    lines: string[],
+    receivedAt: number,
+    authoritativePromotion = false,
+  ) {
+    if (!lines.length) return;
+    const now = Date.now();
+    const queueDepthAtReceipt = enQueueRef.current.length;
+    for (const [text, meta] of recentEnTextRef.current) {
+      if (now - meta.seenAt > EN_DUPLICATE_SUPPRESS_MS) recentEnTextRef.current.delete(text);
+    }
+    const filteredLines = lines.filter((line) => {
+      const normalized = normalizeDisplayText(line);
+      if (!normalized) return false;
+      // A matching streaming preview is already accepted content. Its final
+      // must be promoted even when identical wording appeared in an older
+      // sequence during the legacy 45-second text-dedup window.
+      if (authoritativePromotion) return true;
+      // Preserve the existing text-based duplicate policy. Same-sequence
+      // revisions are allowed through so they can replace their own entries.
+      if (enDisplayRef.current.some((entry) => entry.seq === seq)) return true;
+      // Seq-aware dedup (same rationale as enqueueEnglish above):
+      // suppress only when the SAME seq already carries this text.
+      // Cross-segment textual repetition is intentional and passes.
+      const recentlyShown = recentEnTextRef.current.get(normalized);
+      if (recentlyShown && now - recentlyShown.seenAt < EN_DUPLICATE_SUPPRESS_MS
+          && recentlyShown.seq === seq) return false;
+      const queued = enQueueRef.current.some((entry) =>
+        normalizeDisplayText(entry.text) === normalized && entry.seq === seq);
+      if (queued) return false;
+      return !enDisplayRef.current.some((entry) =>
+        normalizeDisplayText(entry.text) === normalized && entry.seq === seq);
+    });
+    if (!filteredLines.length) {
+      if (VIEWER_LATENCY_TRACE) console.info("[VIEWER_LATENCY] final_rejected", {
+        roomId: contextRef.current.roomId ?? null, seq, revision, reason: "duplicate_text",
+      });
+      return;
+    }
+
+    const entries = filteredLines.map((text) => ({
+      id: idCounterRef.current++, seq, text, addedAt: now,
+    }));
+    // An engine transition can leave older paced entries queued on the same
+    // viewer socket. Admit those first (in their existing order) so making the
+    // Gemini final immediate cannot reorder it ahead of accepted older text.
+    let nextDisplay = enDisplayRef.current;
+    while (enQueueRef.current.length > 0) {
+      const pendingSeq = enQueueRef.current[0].seq;
+      const pending: DisplayEntry[] = [];
+      while (enQueueRef.current[0]?.seq === pendingSeq) {
+        pending.push({ ...enQueueRef.current.shift()!, addedAt: now });
+      }
+      if (pendingSeq !== null) {
+        nextDisplay = admitImmediateCaption(nextDisplay, pending, pendingSeq, maxLines);
+      } else {
+        nextDisplay = nextDisplay.concat(pending).slice(-maxLines);
+      }
+    }
+    enDisplayRef.current = admitImmediateCaption(nextDisplay, entries, seq, maxLines);
+    for (const entry of entries) {
+      const normalized = normalizeDisplayText(entry.text);
+      if (normalized) recentEnTextRef.current.set(normalized, { seenAt: now, seq: entry.seq });
+    }
+    // A prior caption can leave an empty-queue dwell timer behind. It must
+    // not gate this final or wake later and mutate the immediate-only state.
+    if (timerRef.current !== null) {
+      clearTimeout(timerRef.current);
+      timerRef.current = null;
+      nextSlotAtRef.current = 0;
+    }
+    pendingDomTraceRef.current.set(seq, {
+      receivedAt,
+      revision,
+      expected: entries.map((entry) => normalizeDisplayText(entry.text)),
+      queueDepth: queueDepthAtReceipt,
+      hidden: typeof document !== "undefined" && document.visibilityState !== "visible",
+    });
+    syncEnglishLines();
+  }
+
+  // useLayoutEffect runs after React has committed this component's DOM
+  // mutations. The duration is browser-local receipt-to-DOM commit, not a
+  // physical screen-paint measurement.
+  useLayoutEffect(() => {
+    if (!VIEWER_LATENCY_TRACE || pendingDomTraceRef.current.size === 0) return;
+    const visible = new Set(enLines.map(normalizeDisplayText));
+    const committedAt = performance.now();
+    for (const [seq, sample] of pendingDomTraceRef.current) {
+      const committedCount = sample.expected.filter((text) => visible.has(text)).length;
+      console.info("[VIEWER_LATENCY] caption_dom_committed", {
+        roomId: contextRef.current.roomId ?? null,
+        seq,
+        revision: sample.revision,
+        receiptToDomMs: Number((committedAt - sample.receivedAt).toFixed(2)),
+        expectedEntries: sample.expected.length,
+        committedEntries: committedCount,
+        queueDepthAtReceipt: sample.queueDepth,
+        hidden: sample.hidden,
+      });
+      pendingDomTraceRef.current.delete(seq);
+    }
+  }, [enLines]);
 
   function postPipelineTrace(utteranceId: string | null | undefined, receivedAt: number, renderedAt: number) {
     if (!utteranceId) return;
@@ -338,14 +565,41 @@ export function useSubtitleSocket(explicitUrl?: string, opts: Options = {}) {
     previewUtteranceIdRef.current = null;
   }
 
-  function showReviewedPreview(text: string, utteranceId: string | null | undefined, receivedAt: number) {
+  // Reviewed captions take ownership of the current row. The Gemini
+  // live-partial pipeline — a timer-paced overlay that
+  // syncEnglishLines appends over `enDisplayRef` whenever
+  // `geminiPreviewRef.current` is set — must be torn down so the just-
+  // added reviewed entry isn't immediately overlaid by a stale live
+  // partial. Covers both the "already visible" and "still waiting on
+  // the throttle timer" cases: `cancelPendingGeminiPartial()` bumps
+  // the generation (any pending `applyPendingGeminiPartial` becomes a
+  // no-op) and nulls `pendingGeminiPartialRef`; nulling
+  // `geminiPreviewRef` removes the currently-overlaid partial.
+  // History entries (prior finals) in `enDisplayRef` are preserved.
+  function displaceLiveGeminiPartialForReviewed() {
+    cancelPendingGeminiPartial();
+    geminiPreviewRef.current = null;
+  }
+
+  function showReviewedPreview(
+    text: string,
+    utteranceId: string | null | undefined,
+    receivedAt: number,
+    seq: number | null = null,
+  ) {
     if (!text) return;
     const now = Date.now();
+    const normalized = normalizeDisplayText(text);
+    if (isReviewedPreviewDualEmission(
+      normalized, seq,
+      recentEnTextRef.current.get(normalized),
+      now, EN_DUPLICATE_SUPPRESS_MS,
+    )) return;
     const entry: DisplayEntry = { id: idCounterRef.current++, seq: null, text, addedAt: now };
     enDisplayRef.current = enDisplayRef.current.concat(entry).slice(-maxLines);
-    const normalized = normalizeDisplayText(text);
-    if (normalized) recentEnTextRef.current.set(normalized, now);
-    setEnLines(enDisplayRef.current.map((e) => e.text));
+    if (normalized) recentEnTextRef.current.set(normalized, { seenAt: now, seq });
+    displaceLiveGeminiPartialForReviewed();
+    syncEnglishLines();
     setEnFinal(text);
     previewLineIdRef.current = entry.id;
     previewShownAtRef.current = now;
@@ -353,7 +607,12 @@ export function useSubtitleSocket(explicitUrl?: string, opts: Options = {}) {
     postPipelineTrace(utteranceId, receivedAt, Date.now());
   }
 
-  function replaceReviewedPreview(text: string, utteranceId: string | null | undefined, receivedAt: number) {
+  function replaceReviewedPreview(
+    text: string,
+    utteranceId: string | null | undefined,
+    receivedAt: number,
+    seq: number | null = null,
+  ) {
     const shownAt = previewShownAtRef.current;
     const now = Date.now();
     // Dwell floor: server-side state machine already enforces this, but
@@ -362,22 +621,28 @@ export function useSubtitleSocket(explicitUrl?: string, opts: Options = {}) {
     const id = previewLineIdRef.current;
     if (id == null) {
       // No preview on screen — treat as a fresh preview.
-      showReviewedPreview(text, utteranceId, receivedAt);
+      showReviewedPreview(text, utteranceId, receivedAt, seq);
       return;
     }
     const idx = enDisplayRef.current.findIndex((e) => e.id === id);
     if (idx === -1) {
-      showReviewedPreview(text, utteranceId, receivedAt);
+      showReviewedPreview(text, utteranceId, receivedAt, seq);
       return;
     }
+    const normalized = normalizeDisplayText(text);
+    if (isReviewedPreviewDualEmission(
+      normalized, seq,
+      recentEnTextRef.current.get(normalized),
+      now, EN_DUPLICATE_SUPPRESS_MS,
+    )) return;
     const replacement: DisplayEntry = { id: idCounterRef.current++, seq: null, text, addedAt: now };
     enDisplayRef.current = enDisplayRef.current
       .slice(0, idx)
       .concat(replacement)
       .concat(enDisplayRef.current.slice(idx + 1));
-    const normalized = normalizeDisplayText(text);
-    if (normalized) recentEnTextRef.current.set(normalized, now);
-    setEnLines(enDisplayRef.current.map((e) => e.text));
+    if (normalized) recentEnTextRef.current.set(normalized, { seenAt: now, seq });
+    displaceLiveGeminiPartialForReviewed();
+    syncEnglishLines();
     setEnFinal(text);
     previewLineIdRef.current = replacement.id;
     previewShownAtRef.current = now;
@@ -419,6 +684,10 @@ export function useSubtitleSocket(explicitUrl?: string, opts: Options = {}) {
     displaySpeedRef.current = 1;
     highestFinalSeqRef.current = 0;
     recentEnTextRef.current = new Map();
+    pendingDomTraceRef.current.clear();
+    cancelPendingGeminiPartial();
+    geminiPreviewRef.current = null;
+    geminiFinalContinuationRef.current.clear();
     previewShownAtRef.current = null;
     previewLineIdRef.current = null;
     previewUtteranceIdRef.current = null;
@@ -534,68 +803,128 @@ export function useSubtitleSocket(explicitUrl?: string, opts: Options = {}) {
               return;
             }
 
-            if (isTranslation(msg)) {
+            if (isGeminiPreviewClear(msg)) {
+              if (GEMINI_STREAMING_VIEWER) clearGeminiPreview(msg.seq, msg.previewEpoch);
+              return;
+            }
+
+            const translation = normalizeTranslationMessage(msg);
+            if (translation) {
               const receivedAt = Date.now();
+              const receivedAtPerf = performance.now();
 
               // Progressive Manuscript Matcher — priority lane.
               // Reviewed-mode messages have no `seq` and would otherwise be
               // dropped by the guard below. Render them immediately, bypassing
               // the live-translation pacing queue.
-              if (isReviewedMeta(msg.meta)) {
+              if (isReviewedMeta(translation.meta as Translation["meta"])) {
                 if (track !== "en" && track !== "both") return;
-                const utteranceId = typeof msg.meta.utterance_id === "string" ? msg.meta.utterance_id : null;
-                const text =
-                  (typeof msg.payload === "string" && msg.payload) ||
-                  (typeof msg.text === "string" && msg.text) ||
-                  "";
-                // Dual-emission dedup: the hybrid publisher sends new-
-                // shape AND legacy-shape for each publication. Both
-                // carry the same meta.seq. Skip the twin.
-                const metaSeqRaw = (msg.meta as { seq?: unknown }).seq;
-                const seq = typeof metaSeqRaw === "number" ? metaSeqRaw : null;
-                const normalized = normalizeDisplayText(text);
-                if (
-                  isReviewedDualEmissionTwin(
-                    recentReviewedBySeqRef.current,
-                    seq,
-                    normalized,
-                    receivedAt,
-                    EN_DUPLICATE_SUPPRESS_MS,
-                  )
-                ) {
-                  return;
-                }
-                if (msg.meta.kind === "preview") {
-                  showReviewedPreview(text.trim(), utteranceId, receivedAt);
-                } else if (msg.meta.kind === "preview_replace") {
-                  replaceReviewedPreview(text.trim(), utteranceId, receivedAt);
-                } else if (msg.meta.kind === "preview_clear") {
+                const reviewedMeta = translation.meta as ReviewedMeta;
+                const utteranceId = typeof reviewedMeta.utterance_id === "string" ? reviewedMeta.utterance_id : null;
+                if (reviewedMeta.kind === "preview") {
+                  showReviewedPreview(translation.text.trim(), utteranceId, receivedAt, translation.seq);
+                } else if (reviewedMeta.kind === "preview_replace") {
+                  replaceReviewedPreview(translation.text.trim(), utteranceId, receivedAt, translation.seq);
+                } else if (reviewedMeta.kind === "preview_clear") {
                   clearReviewedPreview(utteranceId, receivedAt);
                 }
                 return;
               }
 
-              const seq =
-                typeof msg.meta?.seq === "number"
-                  ? msg.meta.seq
-                  : typeof (msg.meta as any)?.segment_id === "number"
-                  ? Number((msg.meta as any).segment_id)
-                  : null;
-              if (msg.meta?.partial || seq === null) {
-                return; // ignore previews lacking a final sequence id
+              const seq = translation.seq;
+              const meta = translation.meta;
+              const t = translation.text.trim();
+              const revision = typeof meta.rev === "number" ? meta.rev : 0;
+              const previewEpoch = typeof meta.preview_epoch === "number" ? meta.preview_epoch : 0;
+              if (meta.partial === true) {
+                if (GEMINI_STREAMING_VIEWER && isGeminiTranslation(meta) && seq !== null && t) {
+                  scheduleGeminiPartial(seq, revision, previewEpoch, t);
+                }
+                return;
+              }
+              if (seq === null) {
+                if (VIEWER_LATENCY_TRACE && isGeminiFinal(meta)) {
+                  console.info("[VIEWER_LATENCY] final_rejected", {
+                    roomId: contextRef.current.roomId ?? null,
+                    seq,
+                    reason: "missing_sequence",
+                  });
+                }
+                return;
               }
               if (seq < highestFinalSeqRef.current) {
+                if (VIEWER_LATENCY_TRACE && isGeminiFinal(meta)) {
+                  console.info("[VIEWER_LATENCY] final_rejected", {
+                    roomId: contextRef.current.roomId ?? null,
+                    seq,
+                    highestFinalSeq: highestFinalSeqRef.current,
+                    reason: "stale_sequence",
+                  });
+                }
                 return; // discard a translation that completed after a newer segment
+              }
+              const matchingPreview = GEMINI_STREAMING_VIEWER && isGeminiFinal(meta) &&
+                ((geminiPreviewRef.current?.seq === seq && geminiPreviewRef.current.previewEpoch <= previewEpoch) ||
+                  (pendingGeminiPartialRef.current?.seq === seq && pendingGeminiPartialRef.current.previewEpoch <= previewEpoch));
+              const continuationPreview = [geminiPreviewRef.current, pendingGeminiPartialRef.current]
+                .find((preview) => preview?.seq === seq && preview.previewEpoch <= previewEpoch && preview.prefixSeq !== null);
+              if (continuationPreview?.prefixSeq !== null && continuationPreview?.prefixSeq !== undefined) {
+                geminiFinalContinuationRef.current.set(seq, {
+                  prefixSeq: continuationPreview.prefixSeq,
+                  prefixText: continuationPreview.prefixText,
+                });
+              }
+              const continuation = geminiFinalContinuationRef.current.get(seq);
+              const displayText = continuation
+                ? joinCaptionContinuation(continuation.prefixText, t)
+                : t;
+              if (continuation) {
+                enDisplayRef.current = enDisplayRef.current.filter((entry) => entry.seq !== continuation.prefixSeq);
+              }
+              const sameSeqAlreadyFinal = enDisplayRef.current.some((entry) => entry.seq === seq);
+              const pendingPartial = pendingGeminiPartialRef.current;
+              if (isGeminiFinal(meta) && pendingPartialPrecedesFinal(pendingPartial, { seq, previewEpoch })) {
+                cancelPendingGeminiPartial();
+              }
+              // A final supersedes a preview from the same/older caption
+              // identity. Preserve only a genuinely newer preview, which can
+              // arrive before an out-of-order older final.
+              if (pendingPartialPrecedesFinal(geminiPreviewRef.current, { seq, previewEpoch })) {
+                geminiPreviewRef.current = null;
               }
               if (seq > highestFinalSeqRef.current) {
                 highestFinalSeqRef.current = seq;
               }
-              const text =
-                (typeof msg.payload === "string" && msg.payload) ||
-                (typeof msg.meta?.translated === "string" && msg.meta.translated) ||
-                "";
-              const t = text.trim();
               if (!t) return;
+              // Reviewed final whose text matches the preview entry
+              // currently on screen: splitSentences (below) will enqueue
+              // one row per sentence, but the preview is a single
+              // full-text row. Dedup by normalized text (used by
+              // enqueueEnglish) can't catch this because the preview
+              // string is longer than either individual sentence —
+              // nothing is byte-equal. Remove the preview entry in place
+              // so the final's split-sentence rows take its slot. Narrow
+              // guard: must be a reviewed final, must still have a
+              // preview on screen, and the texts must match normalized.
+              // Non-reviewed live finals fall through to the existing
+              // keep-preview-row + text-dedup path (per the
+              // clearPreviewFromDisplay comment).
+              const isReviewedFinal =
+                (meta as { mode?: unknown }).mode === "reviewed" &&
+                (meta as { is_final?: unknown }).is_final === true;
+              if (isReviewedFinal && previewLineIdRef.current != null) {
+                const previewId = previewLineIdRef.current;
+                const previewEntry = enDisplayRef.current.find((e) => e.id === previewId);
+                if (previewEntry) {
+                  const normPrev = normalizeDisplayText(previewEntry.text);
+                  const normFinal = normalizeDisplayText(displayText);
+                  if (normPrev && normPrev === normFinal) {
+                    enDisplayRef.current = enDisplayRef.current.filter((e) => e.id !== previewId);
+                    recentEnTextRef.current.delete(normPrev);
+                    syncEnglishLines();
+                  }
+                }
+              }
               // Live translation arrived — drop any lingering reviewed preview
               // so pacing shows only the authoritative live text (unconfirmed-
               // commit path). If text matches the preview, dedup below skips it.
@@ -603,11 +932,49 @@ export function useSubtitleSocket(explicitUrl?: string, opts: Options = {}) {
               // Backend hint: server-side TTS audio is on its way for this line.
               // Listener page uses this to hold off SpeechSynthesis so we don't
               // double-play the sentence.
-              if (msg.meta && (msg.meta as any).expect_server_audio === true) {
+              if (meta.expect_server_audio === true) {
                 try { onServerAudioExpectedRef.current?.(t, seq); } catch { /* ignore */ }
               }
-              setEnFinal(t);
-              if (track === "en" || track === "both") enqueueEnglish(seq, splitSentences(t));
+              setEnFinal(displayText);
+              if (track === "en" || track === "both") {
+                const lines = splitSentences(displayText);
+                // Streaming promotion is always immediate. The general
+                // immediate-finals switch is intentionally not required.
+                const immediate = isGeminiFinal(meta) && (
+                  matchingPreview || sameSeqAlreadyFinal || GEMINI_IMMEDIATE_FINALS
+                );
+                if (VIEWER_LATENCY_TRACE && isGeminiFinal(meta)) {
+                  console.info("[VIEWER_LATENCY] final_received", {
+                    roomId: contextRef.current.roomId ?? null,
+                    seq,
+                    revision,
+                    immediate,
+                    queueDepth: enQueueRef.current.length,
+                    residualDwellMs: Math.max(0, nextSlotAtRef.current - Date.now()),
+                    hidden: document.visibilityState !== "visible",
+                  });
+                }
+                if (immediate) {
+                  admitGeminiFinalImmediately(
+                    seq,
+                    revision,
+                    lines,
+                    receivedAtPerf,
+                    matchingPreview,
+                  );
+                } else {
+                  if (VIEWER_LATENCY_TRACE && isGeminiFinal(meta)) {
+                    pendingDomTraceRef.current.set(seq, {
+                      receivedAt: receivedAtPerf,
+                      revision,
+                      expected: lines.map(normalizeDisplayText),
+                      queueDepth: enQueueRef.current.length,
+                      hidden: document.visibilityState !== "visible",
+                    });
+                  }
+                  enqueueEnglish(seq, lines);
+                }
+              }
               return;
             }
 
@@ -661,6 +1028,9 @@ export function useSubtitleSocket(explicitUrl?: string, opts: Options = {}) {
         clearTimeout(timerRef.current);
         timerRef.current = null;
       }
+      cancelPendingGeminiPartial();
+      geminiPreviewRef.current = null;
+      geminiFinalContinuationRef.current.clear();
       if (staleSocketTimerRef.current !== null) {
         clearInterval(staleSocketTimerRef.current);
         staleSocketTimerRef.current = null;
