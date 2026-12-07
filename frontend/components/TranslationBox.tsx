@@ -79,7 +79,7 @@ const TTS_PROVIDER_OPTIONS = [
 ] as const
 
 type TTSProvider = (typeof TTS_PROVIDER_OPTIONS)[number]['value']
-export type TranslationEngine = 'deepgram' | 'openai-realtime-translate' | 'gemini-live-translate'
+export type TranslationEngine = 'deepgram' | 'openai-realtime-translate' | 'gemini-live-translate' | 'deepgram-plus-gemini'
 type BroadcastIssueTone = 'warning' | 'critical'
 type BroadcastIssue = {
   id: string
