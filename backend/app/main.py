@@ -6170,7 +6170,7 @@ async def ws_stt_hybrid_deepgram_gemini(websocket: WebSocket):
                         "consumer",
                         "client_disconnect",
                         code=msg.get("code"),
-                        reason=str(msg.get("reason") or "")[:120],
+                        close_reason=str(msg.get("reason") or "")[:120],
                     )
                     break
                 if (pcm48 := msg.get("bytes")):
