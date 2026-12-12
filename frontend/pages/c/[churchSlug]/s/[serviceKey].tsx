@@ -671,13 +671,13 @@ export default function ChurchServiceListenerPage() {
                   <div
                     key={`${i}-${line.slice(0, 12)}`}
                     style={{
-                      fontSize: isCurrent ? "clamp(28px, 4.5vw, 68px)" : "clamp(16px, 2.6vw, 40px)",
-                      fontWeight: isCurrent ? 700 : 300,
+                      fontSize: "clamp(28px, 4.5vw, 68px)",
+                      fontWeight: isCurrent ? 700 : 400,
                       wordBreak: "break-word",
                       lineHeight: 1.2,
-                      opacity: isCurrent ? 1 : 0.35,
+                      opacity: isCurrent ? 1 : 0.7,
                       color: isCurrent ? "#F2F3F4" : "#DED1C6",
-                      letterSpacing: isCurrent ? "-0.01em" : "0",
+                      letterSpacing: "-0.01em",
                       textShadow: isCurrent ? "0 2px 24px rgba(15,45,77,0.8), 0 0 60px rgba(167,118,147,0.15)" : "none",
                       transition: "opacity 300ms ease",
                       animation: isCurrent ? "text-in 250ms ease forwards" : "none",
