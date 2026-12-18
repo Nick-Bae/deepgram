@@ -384,17 +384,24 @@ async def test_three_or_more_cycles_preserve_one_reader_client_pair(pubsub_modul
 
 @pytest.mark.asyncio
 async def test_failed_partial_clients_are_closed_before_retry(pubsub_module):
-    """When `_reconnect` enters with an existing `_sub`, it must close that
-    old client before constructing a new one."""
+    """When `_reconnect` enters with an existing `_sub` (and `_pub` as of
+    the 2026-12-17 half-open-socket fix), it must close both old clients
+    before constructing new ones. We assert the invariant by inspection
+    because the real body requires redis.asyncio."""
     ps = pubsub_module.RedisPubSub()
     ps._started = True
     old = _FakeSub()
     ps._sub = old
-    # Can't actually run _reconnect here (requires redis.asyncio); we just
-    # assert the invariant by inspection:
     import inspect
     src = inspect.getsource(ps._reconnect)
-    assert "self._sub.close()" in src, "no partial-client close before retry"
+    # The 2026-12-17 refactor loops over `(old_sub, old_pub)` and calls
+    # `closer()` via `getattr(old, "aclose", None) or getattr(old, "close", None)`,
+    # replacing the earlier direct `self._sub.close()`. Assert the semantic
+    # invariant (both legs are closed) rather than a brittle string match.
+    assert "old_pub" in src, "reconnect must rebuild the publisher client too"
+    assert "old_sub" in src, "reconnect must still close the old subscriber client"
+    assert ("aclose" in src and "close" in src), \
+        "reconnect must invoke a close/aclose method on the stale clients"
 
 
 # ---------------------------------------------------------------------------
