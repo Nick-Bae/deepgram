@@ -108,6 +108,14 @@ EVENT_PROBE_ESCALATED = "redis_probe_escalated_disconnect"
 # on other instances. Returned `seq=None` tells the caller to skip `_rseq`
 # stamping for this message.
 EVENT_PUBLISH_TIMEOUT = "redis_publish_timeout"
+# 2026-12-18: Emitted when a probe outcome arrives whose captured
+# `gen_at_entry` no longer matches the current `_connection_generation`,
+# so the counter is not mutated. Covers both stale failures (ignored
+# before increment/escalation) and stale successes (ignored before
+# counter reset). Rare in steady state — a burst means a probe that
+# started before a reconnect only finished after. Useful for detecting
+# interleaving pathologies in post-mortems.
+EVENT_PROBE_STALE_IGNORED = "redis_probe_stale_generation_ignored"
 
 
 # Fields whose values are set by the emitter itself and cannot be
@@ -620,8 +628,14 @@ class RedisPubSub:
                         rtt_ms=rtt_ms,
                         message=f"redis probe ok rtt_ms={rtt_ms}",
                     )
-                    # 2026-12-17: Any successful probe resets the counter.
-                    self._consecutive_probe_failures = 0
+                    # 2026-12-17 / 2026-12-18: Reset the counter — but
+                    # under a generation guard. Stale-generation
+                    # probe_ok must not stomp a fresh generation's
+                    # counter.
+                    self._handle_probe_success(
+                        probe_id=probe_id,
+                        gen_at_entry=gen_at_probe_start,
+                    )
                 finally:
                     # ALWAYS clean up the pending entry — including
                     # on CancelledError (which propagates through
@@ -662,8 +676,8 @@ class RedisPubSub:
         escalate_after: int,
     ) -> None:
         """Increment the consecutive-failure counter; if the threshold is
-        reached AND the generation hasn't rolled, emit escalation and
-        flip `_connected=False` so the reader loop enters `_reconnect`.
+        reached, emit escalation and flip `_connected=False` so the reader
+        loop enters `_reconnect`.
 
         Added 2026-12-17. The threshold is picked up from
         `ENV.REDIS_PROBE_FAILURES_BEFORE_RECONNECT` (default 3), which
@@ -671,11 +685,29 @@ class RedisPubSub:
         ~90 s to escalation — below a Memorystore BASIC maintenance
         primary-swap window but above an incidental network blip.
 
-        Generation-guarded: if a reconnect has already superseded the
-        generation the probe captured at start, do NOT flip
-        `_connected=False` — the stale failure's observation window
-        belongs to a replaced connection.
+        2026-12-18: Generation guard moved BEFORE the counter increment
+        (previously was only before the `_connected=False` flip). A
+        probe that captured generation N at entry and reports failure
+        AFTER a successful `_reconnect` advanced the generation to N+1
+        is a stale observation about the retired connection — it must
+        not grow the counter for the fresh connection, and it must not
+        emit escalation. Emit `redis_probe_stale_generation_ignored`
+        instead so the operator can see the drop in logs.
         """
+        if self._connection_generation != gen_at_entry:
+            _emit(
+                EVENT_PROBE_STALE_IGNORED,
+                "INFO",
+                reason=f"probe_failed:{reason}",
+                probe_id=probe_id,
+                gen_at_entry=gen_at_entry,
+                current_generation=self._connection_generation,
+                message=(
+                    "stale-generation probe failure ignored — "
+                    "counter not incremented"
+                ),
+            )
+            return
         self._consecutive_probe_failures += 1
         if self._consecutive_probe_failures < escalate_after:
             return
@@ -695,6 +727,38 @@ class RedisPubSub:
         # below doesn't leave the counter permanently above the threshold.
         self._consecutive_probe_failures = 0
         self._mark_disconnected_if_current(gen_at_entry)
+
+    def _handle_probe_success(self, *, probe_id: str, gen_at_entry: int) -> None:
+        """Reset the consecutive-failure counter on probe_ok — but only
+        if the probe belonged to the current generation.
+
+        Added 2026-12-18. A probe that captured generation N at entry
+        and finally round-trips AFTER a successful `_reconnect` advanced
+        the generation to N+1 is a stale observation about the retired
+        connection. Resetting the counter on its success would stomp
+        any legitimate failures the fresh connection may have begun to
+        accumulate in the same interval. Although the current
+        single-task probe loop interleaving makes this hard to exploit,
+        the invariant is maintained defensively so a future path that
+        increments the counter from outside the probe loop (e.g., a
+        hypothetical publish-path escalation) cannot be undermined by
+        stale successes.
+        """
+        if self._connection_generation != gen_at_entry:
+            _emit(
+                EVENT_PROBE_STALE_IGNORED,
+                "INFO",
+                reason="probe_ok_stale",
+                probe_id=probe_id,
+                gen_at_entry=gen_at_entry,
+                current_generation=self._connection_generation,
+                message=(
+                    "stale-generation probe_ok ignored — "
+                    "counter not reset"
+                ),
+            )
+            return
+        self._consecutive_probe_failures = 0
 
     async def start(self) -> None:
         """Start the pub/sub adapter.

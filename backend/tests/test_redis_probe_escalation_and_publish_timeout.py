@@ -33,6 +33,7 @@ from app.services.redis_pubsub import (  # noqa: E402
     RedisPubSub,
     EVENT_PROBE_ESCALATED,
     EVENT_PUBLISH_TIMEOUT,
+    EVENT_PROBE_STALE_IGNORED,
 )
 
 
@@ -403,3 +404,193 @@ async def test_probe_gate_skip_resets_counter():
     # behaviour under test is the single-line assignment.
     ps._consecutive_probe_failures = 0
     assert ps._consecutive_probe_failures == 0
+
+
+# ---------------------------------------------------------------------------
+# 2026-12-18 regression: generation guard must gate BOTH increment and
+# reset, not just the `_connected=False` flip. A stale-generation probe
+# failure must not grow the counter; a stale-generation probe_ok must not
+# reset it.
+# ---------------------------------------------------------------------------
+
+
+@pytest.mark.asyncio
+async def test_stale_generation_probe_failure_does_not_increment_counter(monkeypatch):
+    """gen-N probe failure arriving after _reconnect advanced to gen-N+1
+    must NOT increment the counter or emit escalation."""
+    ps = RedisPubSub()
+    events: list[dict] = []
+    import app.services.redis_pubsub as mod
+    monkeypatch.setattr(mod, "_emit", _emit_sink(events))
+
+    ps._pub = _StubPubClient()
+    ps._connected = True
+    ps._connection_generation = 11
+    ps._consecutive_probe_failures = 0
+
+    stale_gen = 10  # the probe captured gen=10 at entry
+
+    # Fire THREE stale-gen failures in a row — would be escalation in the
+    # old code (counter 0→1→2→3). With the fix, all three are dropped.
+    for i in range(3):
+        ps._handle_probe_failure(
+            reason="timeout", probe_id=f"stale-{i}",
+            gen_at_entry=stale_gen, escalate_after=3,
+        )
+
+    assert ps._consecutive_probe_failures == 0, (
+        "stale-generation failures must not grow the fresh counter"
+    )
+    assert ps._connected is True, (
+        "stale-generation failures must not flip _connected on the fresh gen"
+    )
+    assert not any(e["event"] == EVENT_PROBE_ESCALATED for e in events), (
+        "stale-generation failures must not emit escalation"
+    )
+    stale_dropped = [e for e in events if e["event"] == EVENT_PROBE_STALE_IGNORED]
+    assert len(stale_dropped) == 3, (
+        "each stale drop should emit redis_probe_stale_generation_ignored"
+    )
+    assert all(e["gen_at_entry"] == 10 for e in stale_dropped)
+    assert all(e["current_generation"] == 11 for e in stale_dropped)
+
+
+@pytest.mark.asyncio
+async def test_current_generation_probe_failure_still_increments(monkeypatch):
+    """Regression against the fix: a fresh-generation failure must still
+    increment the counter and still escalate at the threshold."""
+    ps = RedisPubSub()
+    events: list[dict] = []
+    import app.services.redis_pubsub as mod
+    monkeypatch.setattr(mod, "_emit", _emit_sink(events))
+
+    ps._pub = _StubPubClient()
+    ps._connected = True
+    ps._connection_generation = 5
+    ps._consecutive_probe_failures = 0
+
+    # Three current-generation failures → escalation.
+    for i in range(3):
+        ps._handle_probe_failure(
+            reason="timeout", probe_id=f"fresh-{i}",
+            gen_at_entry=5, escalate_after=3,
+        )
+
+    assert ps._consecutive_probe_failures == 0, (
+        "escalation resets the counter"
+    )
+    assert ps._connected is False, (
+        "third current-generation failure flips _connected"
+    )
+    escalated = [e for e in events if e["event"] == EVENT_PROBE_ESCALATED]
+    assert len(escalated) == 1
+    # No stale-drop events for fresh-generation failures.
+    assert not any(e["event"] == EVENT_PROBE_STALE_IGNORED for e in events)
+
+
+@pytest.mark.asyncio
+async def test_stale_generation_probe_ok_does_not_reset_counter(monkeypatch):
+    """gen-N probe_ok arriving after _reconnect advanced to gen-N+1 must
+    NOT reset the fresh generation's counter."""
+    ps = RedisPubSub()
+    events: list[dict] = []
+    import app.services.redis_pubsub as mod
+    monkeypatch.setattr(mod, "_emit", _emit_sink(events))
+
+    ps._pub = _StubPubClient()
+    ps._connected = True
+    ps._connection_generation = 12
+    # Simulate that TWO legitimate fresh-generation failures have already
+    # accumulated against the current generation.
+    ps._consecutive_probe_failures = 2
+
+    stale_gen = 11
+
+    # A stale-generation success arrives (captured gen=11 at probe start).
+    # Must leave the counter at 2.
+    ps._handle_probe_success(probe_id="stale-ok", gen_at_entry=stale_gen)
+
+    assert ps._consecutive_probe_failures == 2, (
+        "stale-generation probe_ok must not stomp the fresh counter"
+    )
+    stale_dropped = [e for e in events if e["event"] == EVENT_PROBE_STALE_IGNORED]
+    assert len(stale_dropped) == 1
+    assert stale_dropped[0]["reason"] == "probe_ok_stale"
+    assert stale_dropped[0]["gen_at_entry"] == 11
+    assert stale_dropped[0]["current_generation"] == 12
+
+
+@pytest.mark.asyncio
+async def test_current_generation_probe_ok_still_resets_counter(monkeypatch):
+    """Regression against the fix: a fresh-generation probe_ok must
+    still clear the counter."""
+    ps = RedisPubSub()
+    events: list[dict] = []
+    import app.services.redis_pubsub as mod
+    monkeypatch.setattr(mod, "_emit", _emit_sink(events))
+
+    ps._pub = _StubPubClient()
+    ps._connected = True
+    ps._connection_generation = 3
+    ps._consecutive_probe_failures = 2
+
+    ps._handle_probe_success(probe_id="fresh-ok", gen_at_entry=3)
+
+    assert ps._consecutive_probe_failures == 0
+    # No stale-drop for a fresh success.
+    assert not any(e["event"] == EVENT_PROBE_STALE_IGNORED for e in events)
+
+
+@pytest.mark.asyncio
+async def test_stale_failure_does_not_poison_fresh_escalation(monkeypatch):
+    """End-to-end invariant: a stale failure appearing mid-sequence of
+    fresh failures must not cause premature escalation.
+
+    Sequence against threshold=3:
+      1. gen=7 → fresh fail (counter 0 → 1)
+      2. gen=7 → fresh fail (counter 1 → 2)
+      3. stale (gen_at_entry=6, current=7) → dropped (counter stays 2)
+      4. gen=7 → fresh fail (counter 2 → 3) → escalates
+
+    Without the fix, step 3 would have taken the counter to 3 and
+    escalated one failure early."""
+    ps = RedisPubSub()
+    events: list[dict] = []
+    import app.services.redis_pubsub as mod
+    monkeypatch.setattr(mod, "_emit", _emit_sink(events))
+
+    ps._pub = _StubPubClient()
+    ps._connected = True
+    ps._connection_generation = 7
+    ps._consecutive_probe_failures = 0
+
+    # 1-2: two fresh failures
+    ps._handle_probe_failure(
+        reason="timeout", probe_id="f1",
+        gen_at_entry=7, escalate_after=3,
+    )
+    ps._handle_probe_failure(
+        reason="timeout", probe_id="f2",
+        gen_at_entry=7, escalate_after=3,
+    )
+    assert ps._consecutive_probe_failures == 2
+    assert not any(e["event"] == EVENT_PROBE_ESCALATED for e in events)
+
+    # 3: stale failure must NOT advance
+    ps._handle_probe_failure(
+        reason="timeout", probe_id="stale",
+        gen_at_entry=6, escalate_after=3,
+    )
+    assert ps._consecutive_probe_failures == 2, (
+        "stale failure must not advance counter — premature escalation bug"
+    )
+    assert not any(e["event"] == EVENT_PROBE_ESCALATED for e in events)
+
+    # 4: third fresh failure NOW escalates
+    ps._handle_probe_failure(
+        reason="timeout", probe_id="f3",
+        gen_at_entry=7, escalate_after=3,
+    )
+    escalated = [e for e in events if e["event"] == EVENT_PROBE_ESCALATED]
+    assert len(escalated) == 1
+    assert escalated[0]["consecutive_failures"] == 3
