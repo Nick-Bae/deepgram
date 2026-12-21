@@ -6158,9 +6158,21 @@ async def ws_stt_hybrid_deepgram_gemini(websocket: WebSocket):
     # from the Gemini stream to keep Deepgram's stream unimpaired.
     gemini_pcm_queue: asyncio.Queue[bytes] = asyncio.Queue(maxsize=200)
     gemini_dropped_frames = 0
+    # Audio-activity heartbeat. The three non-hybrid STT handlers
+    # (`ws_stt_deepgram`, OpenAI Realtime, `ws_stt_gemini_live_translate`)
+    # call `multichurch_store.touch_audio` every 20 s of wall-clock
+    # from inside their PCM-receive branch; the hybrid handler was
+    # added without that call, and the room sweeper reads `lastAudioAt`
+    # to decide `idle_timeout` (`_room_sweeper_loop`,
+    # `multichurch_store.stale_live_rooms`, `ROOM_IDLE_TIMEOUT_SEC=900`).
+    # Without the heartbeat, every hybrid session ends at startedAt+~900 s
+    # even when audio is flowing continuously. Observed in production
+    # on 2026-12-13 (4×) and 2026-12-20 (2×) for ark/sun-11am +
+    # ark/sun-2pm. See the 20-second block below.
+    last_audio_touch_ts = 0.0
 
     async def from_client_to_providers() -> None:
-        nonlocal gemini_dropped_frames
+        nonlocal gemini_dropped_frames, last_audio_touch_ts
         print("[HYBRID][consumer] started")
         try:
             while True:
@@ -6199,6 +6211,13 @@ async def ws_stt_hybrid_deepgram_gemini(websocket: WebSocket):
                         if gemini_dropped_frames <= 3 or gemini_dropped_frames % 100 == 0:
                             print(
                                 f"[HYBRID][gemini-queue-full] dropped={gemini_dropped_frames}"
+                            )
+                    if org_id and room_id:
+                        now_ts = time.time()
+                        if (now_ts - last_audio_touch_ts) >= 20:
+                            last_audio_touch_ts = now_ts
+                            asyncio.get_running_loop().run_in_executor(
+                                None, multichurch_store.touch_audio, org_id, room_id
                             )
                     if (
                         hybrid.client_pcm_frames == 1
