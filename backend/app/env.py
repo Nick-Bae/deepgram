@@ -114,6 +114,26 @@ class ENV:
     REDIS_RECONNECT_CAP_SEC: float = _env_float_clamped(
         "REDIS_RECONNECT_CAP_SEC", default=60.0, lo=REDIS_RECONNECT_BASE_SEC, hi=300.0
     )
+    # Number of consecutive `redis_probe_failed` emissions after which the
+    # probe loop forces the reader loop into `_reconnect` by flipping
+    # `_connected=False`. Added 2026-12-17 after the Dec 14 Memorystore-
+    # maintenance incident, in which the probe correctly detected a half-open
+    # TCP state but had no escalation path, so the reader quietly idled with
+    # `get_message()` returning None for ~44h. 3 × 30s = ~90s to escalation
+    # at prod defaults — below one Memorystore BASIC maintenance primary-swap
+    # window but above an incidental network blip.
+    REDIS_PROBE_FAILURES_BEFORE_RECONNECT: int = max(
+        1, min(10, int(os.getenv("REDIS_PROBE_FAILURES_BEFORE_RECONNECT", "3")))
+    )
+    # Outer deadline wrapping `publish_room` (INCR + PUBLISH + envelope). Shorter
+    # than `REDIS_COMMAND_TIMEOUT_SEC` because broadcast latency is directly
+    # viewer-visible on the caption path — a translation stuck 5s behind a hung
+    # publish is worse than a translation that fell back to local-only in 2s.
+    # Bounded [0.5, 10] to prevent either a runaway hang or a value so low it
+    # masks ordinary network variance.
+    REDIS_BROADCAST_COMMAND_TIMEOUT_SEC: float = max(
+        0.5, min(10.0, float(os.getenv("REDIS_BROADCAST_COMMAND_TIMEOUT_SEC", "2")))
+    )
     INSTANCE_ID: str = _env_str("INSTANCE_ID", default=f"inst-{uuid.uuid4().hex[:12]}")
 
     @classmethod

@@ -97,6 +97,25 @@ EVENT_READER_ERROR = "redis_pubsub_reader_error"
 # lands in the probe-integration branch.
 EVENT_PROBE_OK = "redis_probe_ok"
 EVENT_PROBE_FAILED = "redis_probe_failed"
+# 2026-12-17: Probe escalation — the probe task flips `_connected=False` after
+# `REDIS_PROBE_FAILURES_BEFORE_RECONNECT` consecutive failures. The reader loop
+# then enters its existing `_reconnect` path. Emitted BEFORE the flag flip so
+# the operator sees the decision moment, not just the reconnect that follows.
+EVENT_PROBE_ESCALATED = "redis_probe_escalated_disconnect"
+# 2026-12-17: `publish_room` wraps INCR + PUBLISH in a single `wait_for`; on
+# timeout we emit this + fall back to local-only. Caller MUST NOT retry — the
+# server may have processed the operation, so a retry risks duplicate delivery
+# on other instances. Returned `seq=None` tells the caller to skip `_rseq`
+# stamping for this message.
+EVENT_PUBLISH_TIMEOUT = "redis_publish_timeout"
+# 2026-12-18: Emitted when a probe outcome arrives whose captured
+# `gen_at_entry` no longer matches the current `_connection_generation`,
+# so the counter is not mutated. Covers both stale failures (ignored
+# before increment/escalation) and stale successes (ignored before
+# counter reset). Rare in steady state — a burst means a probe that
+# started before a reconnect only finished after. Useful for detecting
+# interleaving pathologies in post-mortems.
+EVENT_PROBE_STALE_IGNORED = "redis_probe_stale_generation_ignored"
 
 
 # Fields whose values are set by the emitter itself and cannot be
@@ -299,6 +318,21 @@ class RedisPubSub:
         self._subscribed: set[RoomKey] = set()
         self._lock = asyncio.Lock()
         self._connected = False
+        # 2026-12-17: Monotonic connection generation. Incremented on EVERY
+        # transition into `_connected=True` (initial `start()` + every
+        # successful `_reconnect`). Callers in `publish_room` and
+        # `_probe_loop` capture the generation at entry and only flip
+        # `_connected=False` on failure if the generation still matches.
+        # This prevents an in-flight hung publish or a probe that straddles
+        # a reconnect from invalidating the freshly-healthy state.
+        self._connection_generation: int = 0
+        # 2026-12-17: Consecutive probe-failure counter. Reset to 0 on any
+        # probe_ok, on skip (unsteady connection state), and on every
+        # successful reconnect. When it reaches
+        # `REDIS_PROBE_FAILURES_BEFORE_RECONNECT`, the probe emits
+        # `redis_probe_escalated_disconnect` and flips `_connected=False`
+        # under a generation guard, then resets to 0.
+        self._consecutive_probe_failures: int = 0
 
         # PR #31 §3 W7 — probe path. The adapter subscribes to its
         # OWN probe channel (`{prefix}:probe:{instance_id}`) so a
@@ -353,6 +387,24 @@ class RedisPubSub:
     def set_delivery_callback(self, cb: DeliveryCallback) -> None:
         """Called by ConnectionManager to receive incoming subscribed messages."""
         self._callback = cb
+
+    def _mark_disconnected_if_current(self, gen_at_entry: int) -> bool:
+        """Flip `_connected=False` ONLY if the connection hasn't been
+        rebuilt since the caller started its operation.
+
+        Returns True if the flip happened (caller's generation still live),
+        False if a reconnect has superseded this generation (caller's
+        failure is stale — do nothing).
+
+        Added 2026-12-17 to satisfy requirement 2 ("an old connection's
+        delayed failure cannot invalidate a newly established healthy
+        connection"). The reader loop + probe + publish_room all share this
+        helper so the policy is uniform.
+        """
+        if self._connection_generation != gen_at_entry:
+            return False
+        self._connected = False
+        return True
 
     def set_probe_callback(self, cb: Callable[[dict], Awaitable[None]]) -> None:
         """Register the probe-delivery callback (PR #31 §3 W7).
@@ -462,6 +514,7 @@ class RedisPubSub:
         normal shutdown signal — no failure emit on cancel."""
         interval = float(ENV.REDIS_PROBE_INTERVAL_SEC)
         deadline = float(ENV.REDIS_PROBE_DEADLINE_SEC)
+        escalate_after = int(ENV.REDIS_PROBE_FAILURES_BEFORE_RECONNECT)
         channel = _probe_channel_name(ENV.INSTANCE_ID)
         while self._started:
             try:
@@ -473,7 +526,17 @@ class RedisPubSub:
                     # steady. Not a probe failure: the reader-loop
                     # reconnect is what recovers it, and A5/A6 page
                     # on THAT signal.
+                    # 2026-12-17: Reset escalation counter on skip —
+                    # an unsteady-state gap does not count against
+                    # the N-consecutive-fail threshold.
+                    self._consecutive_probe_failures = 0
                     continue
+                # 2026-12-17: Capture generation at START. On
+                # escalation, the `_connected=False` flip only
+                # applies if generation still matches — so a probe
+                # that straddles a reconnect cannot clobber the
+                # fresh healthy state.
+                gen_at_probe_start = self._connection_generation
                 probe_id = f"probe-{time.monotonic_ns():x}"
                 fut: asyncio.Future = asyncio.get_running_loop().create_future()
                 self._probe_pending[probe_id] = fut
@@ -510,6 +573,12 @@ class RedisPubSub:
                                 f"{deadline:.2f}s"
                             ),
                         )
+                        self._handle_probe_failure(
+                            reason="timeout",
+                            probe_id=probe_id,
+                            gen_at_entry=gen_at_probe_start,
+                            escalate_after=escalate_after,
+                        )
                         continue
                     except Exception as exc:
                         # Distinguish publish-failure from
@@ -529,6 +598,12 @@ class RedisPubSub:
                                 error_class=_classify_failure(exc),
                                 message="redis probe publish failed",
                             )
+                            self._handle_probe_failure(
+                                reason="publish_failed",
+                                probe_id=probe_id,
+                                gen_at_entry=gen_at_probe_start,
+                                escalate_after=escalate_after,
+                            )
                         else:
                             _emit(
                                 EVENT_PROBE_FAILED,
@@ -538,6 +613,12 @@ class RedisPubSub:
                                 error_class=_classify_failure(exc),
                                 message="redis probe raised",
                             )
+                            self._handle_probe_failure(
+                                reason="exception",
+                                probe_id=probe_id,
+                                gen_at_entry=gen_at_probe_start,
+                                escalate_after=escalate_after,
+                            )
                         continue
                     rtt_ms = int(round((time.monotonic() - t_publish) * 1000))
                     _emit(
@@ -546,6 +627,14 @@ class RedisPubSub:
                         probe_id=probe_id,
                         rtt_ms=rtt_ms,
                         message=f"redis probe ok rtt_ms={rtt_ms}",
+                    )
+                    # 2026-12-17 / 2026-12-18: Reset the counter — but
+                    # under a generation guard. Stale-generation
+                    # probe_ok must not stomp a fresh generation's
+                    # counter.
+                    self._handle_probe_success(
+                        probe_id=probe_id,
+                        gen_at_entry=gen_at_probe_start,
                     )
                 finally:
                     # ALWAYS clean up the pending entry — including
@@ -573,8 +662,103 @@ class RedisPubSub:
                     "WARNING",
                     reason="loop_exception",
                     error_class=_classify_failure(exc),
+                    exception_type=type(exc).__name__,
+                    exception_repr=repr(exc)[:200],
                     message="redis probe loop iteration failed",
                 )
+
+    def _handle_probe_failure(
+        self,
+        *,
+        reason: str,
+        probe_id: str,
+        gen_at_entry: int,
+        escalate_after: int,
+    ) -> None:
+        """Increment the consecutive-failure counter; if the threshold is
+        reached, emit escalation and flip `_connected=False` so the reader
+        loop enters `_reconnect`.
+
+        Added 2026-12-17. The threshold is picked up from
+        `ENV.REDIS_PROBE_FAILURES_BEFORE_RECONNECT` (default 3), which
+        combined with the default 30 s interval + 2 s deadline gives
+        ~90 s to escalation — below a Memorystore BASIC maintenance
+        primary-swap window but above an incidental network blip.
+
+        2026-12-18: Generation guard moved BEFORE the counter increment
+        (previously was only before the `_connected=False` flip). A
+        probe that captured generation N at entry and reports failure
+        AFTER a successful `_reconnect` advanced the generation to N+1
+        is a stale observation about the retired connection — it must
+        not grow the counter for the fresh connection, and it must not
+        emit escalation. Emit `redis_probe_stale_generation_ignored`
+        instead so the operator can see the drop in logs.
+        """
+        if self._connection_generation != gen_at_entry:
+            _emit(
+                EVENT_PROBE_STALE_IGNORED,
+                "INFO",
+                reason=f"probe_failed:{reason}",
+                probe_id=probe_id,
+                gen_at_entry=gen_at_entry,
+                current_generation=self._connection_generation,
+                message=(
+                    "stale-generation probe failure ignored — "
+                    "counter not incremented"
+                ),
+            )
+            return
+        self._consecutive_probe_failures += 1
+        if self._consecutive_probe_failures < escalate_after:
+            return
+        _emit(
+            EVENT_PROBE_ESCALATED,
+            "WARNING",
+            reason=reason,
+            probe_id=probe_id,
+            consecutive_failures=self._consecutive_probe_failures,
+            gen_at_entry=gen_at_entry,
+            message=(
+                f"redis probe escalation: {self._consecutive_probe_failures} "
+                f"consecutive failures — requesting reconnect"
+            ),
+        )
+        # Reset counter FIRST so a stale generation-guard rejection
+        # below doesn't leave the counter permanently above the threshold.
+        self._consecutive_probe_failures = 0
+        self._mark_disconnected_if_current(gen_at_entry)
+
+    def _handle_probe_success(self, *, probe_id: str, gen_at_entry: int) -> None:
+        """Reset the consecutive-failure counter on probe_ok — but only
+        if the probe belonged to the current generation.
+
+        Added 2026-12-18. A probe that captured generation N at entry
+        and finally round-trips AFTER a successful `_reconnect` advanced
+        the generation to N+1 is a stale observation about the retired
+        connection. Resetting the counter on its success would stomp
+        any legitimate failures the fresh connection may have begun to
+        accumulate in the same interval. Although the current
+        single-task probe loop interleaving makes this hard to exploit,
+        the invariant is maintained defensively so a future path that
+        increments the counter from outside the probe loop (e.g., a
+        hypothetical publish-path escalation) cannot be undermined by
+        stale successes.
+        """
+        if self._connection_generation != gen_at_entry:
+            _emit(
+                EVENT_PROBE_STALE_IGNORED,
+                "INFO",
+                reason="probe_ok_stale",
+                probe_id=probe_id,
+                gen_at_entry=gen_at_entry,
+                current_generation=self._connection_generation,
+                message=(
+                    "stale-generation probe_ok ignored — "
+                    "counter not reset"
+                ),
+            )
+            return
+        self._consecutive_probe_failures = 0
 
     async def start(self) -> None:
         """Start the pub/sub adapter.
@@ -653,6 +837,12 @@ class RedisPubSub:
                 timeout=ENV.REDIS_COMMAND_TIMEOUT_SEC,
             )
             self._connected = True
+            # 2026-12-17: Advance the connection generation on every healthy
+            # transition into `_connected=True`. Callers (`publish_room`,
+            # `_probe_loop`) compare against this before clobbering state.
+            self._connection_generation += 1
+            # Fresh connection → no stale consecutive-failure debt.
+            self._consecutive_probe_failures = 0
             # Gate E remediation 1: endpoint fields removed. The host /
             # port are sensitive private-VPC values; they appear in no
             # structured field and no message string. Keep only bounded
@@ -664,6 +854,9 @@ class RedisPubSub:
                 prefix=ENV.REDIS_CHANNEL_PREFIX,
                 probe_interval_s=ENV.REDIS_PROBE_INTERVAL_SEC,
                 probe_deadline_s=ENV.REDIS_PROBE_DEADLINE_SEC,
+                probe_escalate_after=ENV.REDIS_PROBE_FAILURES_BEFORE_RECONNECT,
+                broadcast_cmd_timeout_s=ENV.REDIS_BROADCAST_COMMAND_TIMEOUT_SEC,
+                connection_generation=self._connection_generation,
                 message="redis_pubsub started",
             )
         except asyncio.TimeoutError:
@@ -843,30 +1036,71 @@ class RedisPubSub:
         This matters when the caller also delivers `message` locally (see
         ConnectionManager.broadcast_room's parallel path): a mutation here
         could race with json.dumps in the local send loop.
+
+        2026-12-17: Wrapped in a single `asyncio.wait_for` bounded by
+        `REDIS_BROADCAST_COMMAND_TIMEOUT_SEC` so a half-open client socket
+        cannot hang the caption fanout. On timeout we:
+          - emit `redis_publish_timeout` once per attempt (not the sequence
+            we'd get from retrying),
+          - flip `_connected=False` under a generation guard so the reader
+            loop's `_reconnect` path rebuilds BOTH clients,
+          - return None so the caller's local-only fallback stands.
+        We do NOT retry: the server may have processed the INCR and/or
+        PUBLISH before the timeout, so a retry risks duplicate fanout on
+        other instances. Returned `seq=None` means this message does not
+        carry an `_rseq` stamp on the local-delivery leg; viewer-side
+        dedup remains correct because other instances never saw this one.
         """
         if not self._enabled or not self._connected or self._pub is None:
             return None
-        seq = await self._next_seq(org_id, room_id)
-        # Stamp the fanout-layer seq onto the payload under `_rseq` so the
-        # frontend can dedup cross-instance duplicates without colliding with
-        # any application-level `seq` field (Shape 3 messages already use
-        # `message.seq` for per-host-session ordering — see main.py:1487).
-        published_message = dict(message)
-        if seq is not None:
-            published_message["_rseq"] = seq
-        envelope = {
-            "v": _ENVELOPE_VERSION,
-            "seq": seq,
-            "publisher": ENV.INSTANCE_ID,
-            "ts": _iso_now(),
-            "message": published_message,
-        }
-        try:
-            channel = _channel_name(org_id, room_id)
-            await self._pub.publish(channel, json.dumps(envelope, ensure_ascii=False))
+        # Capture state at entry so a concurrent reconnect doesn't let
+        # this call's stale failure clobber the fresh client.
+        pub = self._pub
+        gen_at_entry = self._connection_generation
+        channel = _channel_name(org_id, room_id)
+        timeout_s = float(ENV.REDIS_BROADCAST_COMMAND_TIMEOUT_SEC)
+
+        async def _do_publish() -> Optional[int]:
+            seq = await self._next_seq(org_id, room_id)
+            # Stamp the fanout-layer seq onto the payload under `_rseq` so the
+            # frontend can dedup cross-instance duplicates without colliding
+            # with any application-level `seq` field (Shape 3 messages already
+            # use `message.seq` for per-host-session ordering — see
+            # main.py:1487).
+            published_message = dict(message)
+            if seq is not None:
+                published_message["_rseq"] = seq
+            envelope = {
+                "v": _ENVELOPE_VERSION,
+                "seq": seq,
+                "publisher": ENV.INSTANCE_ID,
+                "ts": _iso_now(),
+                "message": published_message,
+            }
+            await pub.publish(channel, json.dumps(envelope, ensure_ascii=False))
             return seq
+
+        try:
+            return await asyncio.wait_for(_do_publish(), timeout=timeout_s)
+        except asyncio.TimeoutError:
+            _emit(
+                EVENT_PUBLISH_TIMEOUT,
+                "WARNING",
+                timeout_seconds=timeout_s,
+                gen_at_entry=gen_at_entry,
+                message=(
+                    "redis publish_room timed out — local delivery "
+                    "continues; requesting reconnect"
+                ),
+            )
+            self._mark_disconnected_if_current(gen_at_entry)
+            return None
         except Exception as exc:
             log.warning("redis PUBLISH failed org=%s room=%s: %s", org_id, room_id, exc)
+            # A raised exception on the live client almost always means the
+            # transport is gone. Ask the reader loop to rebuild, but only
+            # if no healthy reconnect has already superseded this generation.
+            self._mark_disconnected_if_current(gen_at_entry)
             return None
 
     async def ensure_subscription(self, org_id: str, room_id: str) -> bool:
@@ -1044,11 +1278,38 @@ class RedisPubSub:
         await asyncio.sleep(delay)
         try:
             import redis.asyncio as aioredis  # type: ignore
-            if self._sub is not None:
+            # 2026-12-17: Rebuild BOTH clients. The previous version only
+            # rebuilt `_sub`; a half-open `_pub` TCP (e.g. after a
+            # Memorystore primary-swap left the old client wedged) would
+            # otherwise survive the reconnect and keep hanging publish
+            # commands. Close old clients best-effort with a bounded wait
+            # so a hung .aclose() can't stall the reconnect itself.
+            old_pub = self._pub
+            old_sub = self._sub
+            self._pub = None
+            self._sub = None
+            for old in (old_sub, old_pub):
+                if old is None:
+                    continue
                 try:
-                    await self._sub.close()
+                    closer = getattr(old, "aclose", None) or getattr(old, "close", None)
+                    if closer is not None:
+                        res = closer()
+                        if hasattr(res, "__await__"):
+                            await asyncio.wait_for(
+                                res, timeout=ENV.REDIS_COMMAND_TIMEOUT_SEC,
+                            )
                 except Exception:
+                    # Best-effort close; abandoned old clients will be
+                    # GC'd when their pending ops resolve or raise.
                     pass
+            self._pub = aioredis.Redis(
+                host=ENV.REDIS_HOST,
+                port=ENV.REDIS_PORT,
+                password=ENV.REDIS_PASSWORD or None,
+                socket_connect_timeout=ENV.REDIS_CONNECT_TIMEOUT_SEC,
+                decode_responses=True,
+            )
             self._sub = aioredis.Redis(
                 host=ENV.REDIS_HOST,
                 port=ENV.REDIS_PORT,
@@ -1056,6 +1317,8 @@ class RedisPubSub:
                 socket_connect_timeout=ENV.REDIS_CONNECT_TIMEOUT_SEC,
                 decode_responses=True,
             )
+            # PING both to confirm both legs round-trip, not just `_sub`.
+            await asyncio.wait_for(self._pub.ping(), timeout=ENV.REDIS_COMMAND_TIMEOUT_SEC)
             await asyncio.wait_for(self._sub.ping(), timeout=ENV.REDIS_COMMAND_TIMEOUT_SEC)
             # Reconcile _subscribed against _ref_counts under _lock. Without the
             # lock, a concurrent release_subscription can pop the last refcount
@@ -1081,10 +1344,13 @@ class RedisPubSub:
                 )
                 if not desired and not probe_channel:
                     self._connected = True
+                    self._connection_generation += 1
+                    self._consecutive_probe_failures = 0
                     _emit(
                         EVENT_RECONNECTED,
                         "INFO",
                         rooms_resubscribed=0,
+                        connection_generation=self._connection_generation,
                         message="redis pubsub reconnected; 0 rooms to resubscribe",
                     )
                     return
@@ -1134,10 +1400,18 @@ class RedisPubSub:
                 if probe_channel:
                     self._probe_subscribed = True
                 self._connected = True
+                # 2026-12-17: Advance generation + reset escalation state
+                # under `_lock`, atomic with `_connected=True`. Anything
+                # that observed the OLD generation and later tries to
+                # flip `_connected=False` will no-op via the generation
+                # guard in `_mark_disconnected_if_current`.
+                self._connection_generation += 1
+                self._consecutive_probe_failures = 0
                 _emit(
                     EVENT_RECONNECTED,
                     "INFO",
                     rooms_resubscribed=len(self._subscribed),
+                    connection_generation=self._connection_generation,
                     message=(
                         f"redis pubsub reconnected; "
                         f"{len(self._subscribed)} rooms resubscribed (bulk)"
